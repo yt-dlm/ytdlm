@@ -20,9 +20,12 @@ const {
 } = require('./webm');
 const { decipherSabrUrl } = require('./decipher');
 const { resolveSabrContext, sanitizeFilename } = require('./innertube');
+const { fetchValidated, readResponseBytes } = require('./http-safe');
 
 const SABR_FETCH_TIMEOUT_MS = 20000;
 const MAX_SABR_REDIRECTS = 10;
+const MAX_SABR_RESPONSE_BYTES = 64 * 1024 * 1024;
+const MAX_SABR_LOOPS = 2000;
 
 /**
  * Creates a real-time Node.js Readable stream of WebM/Opus audio from YouTube SABR UMP.
@@ -50,11 +53,24 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   let session = null;
   let aborted = false;
   let pausedByBackpressure = false;
+  let infoSettled = false;
   let infoResolve, infoReject;
   const infoPromise = new Promise((res, rej) => {
     infoResolve = res;
     infoReject = rej;
   });
+  infoPromise.catch(() => {});
+
+  const settleInfoResolve = val => {
+    if (infoSettled) return;
+    infoSettled = true;
+    infoResolve(val);
+  };
+  const settleInfoReject = err => {
+    if (infoSettled) return;
+    infoSettled = true;
+    infoReject(err);
+  };
 
   const stream = new Readable({
     highWaterMark: options.highWaterMark || 512 * 1024,
@@ -66,6 +82,11 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
     },
     destroy(err, cb) {
       aborted = true;
+      if (!infoSettled) {
+        const abortErr = err || new Error('Stream destroyed before ready');
+        if (!err) abortErr.name = 'AbortError';
+        settleInfoReject(abortErr);
+      }
       if (session && session.abortCtrl) {
         try {
           session.abortCtrl.abort();
@@ -133,12 +154,16 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       });
       const ustreamerBytes = pbDecodeBase64ToU8(ctx.ustreamerConfig);
       if (!ustreamerBytes || ustreamerBytes.length < 16) return false;
+      if (!isAllowedSabrRedirectUrl(ctx.sabrUrl)) return false;
+      const nextUrl = await decipherSabrUrl(ctx.sabrUrl);
+      if (!isAllowedSabrRedirectUrl(nextUrl)) return false;
       session.ustreamerBytes = ustreamerBytes;
       session.fmtMsg = buildFormatIdMsg(ctx.itag, ctx.format.lastModified, ctx.format.xtags);
       session.clientInfoMsg = buildClientInfoMsg(ctx.clientVersion);
-      session.decipheredUrl = await decipherSabrUrl(ctx.sabrUrl);
+      session.decipheredUrl = nextUrl;
       session.playbackCookie = null;
       session.errorCount = 0;
+      session.emptyCount = 0;
       session.redirectCount = 0;
       session.refreshCount = (session.refreshCount || 0) + 1;
       return true;
@@ -156,10 +181,17 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       if (!ustreamerBytes || ustreamerBytes.length < 16) {
         throw new Error('Invalid ustreamerConfig bytes in SABR context');
       }
+      if (!isAllowedSabrRedirectUrl(ctx.sabrUrl)) {
+        throw new Error('Blocked SABR URL');
+      }
 
       const fmtMsg = buildFormatIdMsg(ctx.itag, ctx.format.lastModified, ctx.format.xtags);
       const clientInfoMsg = buildClientInfoMsg(ctx.clientVersion);
       const decipheredUrl = await decipherSabrUrl(ctx.sabrUrl);
+      if (aborted) return;
+      if (!isAllowedSabrRedirectUrl(decipheredUrl)) {
+        throw new Error('Blocked SABR URL');
+      }
 
       session = {
         ctx,
@@ -178,6 +210,7 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         nextTargetMs: startOffsetMs,
         lastMissingMs: undefined,
         errorCount: 0,
+        emptyCount: 0,
         redirectCount: 0,
         refreshCount: 0,
         abortCtrl: null,
@@ -188,11 +221,11 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       ctx.atempoFilter = atempoFilter;
       ctx.effectiveDurationMs = Math.round((ctx.durationMs || 0) / speed);
 
-      infoResolve(ctx);
+      settleInfoResolve(ctx);
       stream.emit('info', ctx);
       pump();
     } catch (err) {
-      infoReject(err);
+      settleInfoReject(err);
       if (!aborted) stream.destroy(err);
     }
   }
@@ -249,11 +282,15 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       u.searchParams.set('alr', 'yes');
       u.searchParams.set('rn', String(++session.rn));
 
-      const resp = await fetch(u.toString(), {
-        method: 'POST',
-        body: reqBytes,
-        signal: abortCtrl.signal,
-      });
+      const resp = await fetchValidated(
+        u.toString(),
+        {
+          method: 'POST',
+          body: reqBytes,
+          signal: abortCtrl.signal,
+        },
+        isAllowedSabrRedirectUrl
+      );
 
       if (aborted) return;
       if (!resp.ok) {
@@ -275,7 +312,7 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         return;
       }
 
-      const buf = new Uint8Array(await resp.arrayBuffer());
+      const buf = await readResponseBytes(resp, MAX_SABR_RESPONSE_BYTES);
       if (aborted) return;
 
       const demuxed = demuxUmp(buf, session.targetItag);
@@ -311,12 +348,31 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
           if (session.errorCount >= 6) {
             throw new Error(`SABR UMP SabrError (part 43) on ${session.videoId}`);
           }
-        } else if (session.hasInit && targetMs > 5000) {
+          if (!aborted && !pausedByBackpressure && !session.reachedEof) {
+            setTimeout(pump, 200);
+          }
+          return;
+        }
+        session.emptyCount = (session.emptyCount || 0) + 1;
+        assembler.flush();
+        if (
+          session.hasInit &&
+          assembler.clustersCount > 0 &&
+          (session.emptyCount >= 2 || targetMs > 5000)
+        ) {
           finishStream();
           return;
         }
+        if (session.emptyCount >= 5) {
+          throw new Error(`Empty SABR response for ${session.videoId}`);
+        }
+        if (!aborted && !pausedByBackpressure && !session.reachedEof) {
+          setTimeout(pump, 150);
+        }
+        return;
       } else {
         session.errorCount = 0;
+        session.emptyCount = 0;
         session.redirectCount = 0;
         for (const seg of demuxed.segments) {
           if (seg.isInit) {
@@ -382,6 +438,7 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       session.reachedEof = false;
       session.nextTargetMs = startOffsetMs;
       session.lastMissingMs = undefined;
+      session.emptyCount = 0;
       session.redirectCount = 0;
       stream.emit('loop', session.ctx);
       setImmediate(pump);
@@ -408,7 +465,13 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
 
   const fmtMsg = buildFormatIdMsg(ctx.itag, ctx.format.lastModified, ctx.format.xtags);
   const clientInfoMsg = buildClientInfoMsg(ctx.clientVersion);
+  if (!isAllowedSabrRedirectUrl(ctx.sabrUrl)) {
+    throw new Error('Blocked SABR URL');
+  }
   let decipheredUrl = await decipherSabrUrl(ctx.sabrUrl);
+  if (!isAllowedSabrRedirectUrl(decipheredUrl)) {
+    throw new Error('Blocked SABR URL');
+  }
 
   const assembler = new WebmClusterAssembler();
   const session = {
@@ -424,18 +487,21 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     nextTargetMs: 0,
     lastMissingMs: undefined,
     errorCount: 0,
+    emptyCount: 0,
     redirectCount: 0,
   };
 
   const durMs = session.durationMs || 0;
+  let completed = false;
 
-  while (true) {
+  for (let iter = 0; iter < MAX_SABR_LOOPS; iter++) {
     let targetMs = 0;
     if (!session.hasInit) {
       targetMs = 0;
     } else {
       const missingMs = assembler.getNextMissingTimeMs(durMs);
       if (missingMs === null && durMs > 0 && assembler.clusters.size > 0) {
+        completed = true;
         break;
       }
       if (missingMs !== null) {
@@ -451,6 +517,7 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
       if (durMs > 0 && targetMs >= durMs - 200) {
         const checkMissing = assembler.getNextMissingTimeMs(durMs);
         if (checkMissing === null || checkMissing >= durMs - 500) {
+          completed = true;
           break;
         }
         targetMs = checkMissing;
@@ -464,11 +531,15 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
 
     let buf;
     try {
-      const resp = await fetch(u.toString(), {
-        method: 'POST',
-        body: reqBytes,
-        signal: AbortSignal.timeout(SABR_FETCH_TIMEOUT_MS),
-      });
+      const resp = await fetchValidated(
+        u.toString(),
+        {
+          method: 'POST',
+          body: reqBytes,
+          signal: AbortSignal.timeout(SABR_FETCH_TIMEOUT_MS),
+        },
+        isAllowedSabrRedirectUrl
+      );
 
       if (!resp.ok) {
         session.errorCount++;
@@ -479,7 +550,7 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
         continue;
       }
 
-      buf = new Uint8Array(await resp.arrayBuffer());
+      buf = await readResponseBytes(resp, MAX_SABR_RESPONSE_BYTES);
     } catch (err) {
       if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         session.errorCount++;
@@ -515,13 +586,28 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
         if (session.errorCount >= 4) {
           throw new Error(`SABR UMP SabrError on ${ctx.videoId}`);
         }
-      } else if (session.hasInit && targetMs > 5000) {
+        await new Promise(r => setTimeout(r, 200));
+        continue;
+      }
+      session.emptyCount = (session.emptyCount || 0) + 1;
+      assembler.flush();
+      if (
+        session.hasInit &&
+        assembler.clustersCount > 0 &&
+        (session.emptyCount >= 2 || targetMs > 5000)
+      ) {
+        completed = true;
         break;
       }
+      if (session.emptyCount >= 5) {
+        throw new Error(`Empty SABR response for ${ctx.videoId}`);
+      }
+      await new Promise(r => setTimeout(r, 150));
       continue;
     }
 
     session.errorCount = 0;
+    session.emptyCount = 0;
     session.redirectCount = 0;
     for (const seg of demuxed.segments) {
       if (seg.isInit) {
@@ -551,6 +637,10 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     }
   }
 
+  if (!completed) {
+    throw new Error('SABR download exceeded max iterations');
+  }
+
   assembler.flush();
   const speed = normalizePlaybackSpeed(options.speed);
   const preservePitch = options.preservePitch !== false;
@@ -576,9 +666,17 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
   if (finalPath === '-') {
     process.stdout.write(built.buffer);
   } else if (finalPath) {
-    const stat = fs.existsSync(finalPath) && fs.statSync(finalPath).isDirectory();
-    if (stat) {
-      finalPath = path.join(finalPath, sanitizeFilename(ctx.title, ctx.author, ctx.itag));
+    const endsWithSep =
+      finalPath.endsWith('/') || finalPath.endsWith('\\');
+    const isDir =
+      endsWithSep ||
+      (fs.existsSync(finalPath) && fs.statSync(finalPath).isDirectory());
+    if (isDir) {
+      fs.mkdirSync(finalPath, { recursive: true });
+      finalPath = path.join(
+        finalPath,
+        sanitizeFilename(ctx.title, ctx.author, ctx.itag)
+      );
     }
     fs.mkdirSync(path.dirname(path.resolve(finalPath)), { recursive: true });
     fs.writeFileSync(finalPath, built.buffer);
@@ -611,7 +709,9 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
   let aborted = false;
   let paused = false;
   let currentSubStream = null;
+  let retryTimer = null;
   let trackIndex = 0;
+  let consecutiveErrors = 0;
   const loopPlaylist = options.loop !== false;
 
   const outStream = new Readable({
@@ -624,6 +724,10 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
     },
     destroy(err, cb) {
       aborted = true;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       if (currentSubStream) {
         try {
           currentSubStream.destroy();
@@ -653,8 +757,13 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
     try {
       target = await resolveNextTarget();
     } catch (err) {
+      consecutiveErrors++;
       outStream.emit('trackError', err);
-      setTimeout(startNextTrack, 1000);
+      if (consecutiveErrors >= 5) {
+        outStream.destroy(err);
+        return;
+      }
+      retryTimer = setTimeout(startNextTrack, 1000);
       return;
     }
 
@@ -670,10 +779,12 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
     currentSubStream = sub;
 
     sub.once('info', info => {
+      consecutiveErrors = 0;
       if (!aborted) outStream.emit('trackStart', info);
     });
 
     sub.on('data', chunk => {
+      consecutiveErrors = 0;
       if (aborted) return;
       if (!outStream.push(chunk)) {
         paused = true;
@@ -691,9 +802,13 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
     sub.once('error', err => {
       if (aborted) return;
       currentSubStream = null;
+      consecutiveErrors++;
       outStream.emit('trackError', err, target);
-      // Auto-skip broken track in 24/7 radio mode instead of killing the stream
-      setTimeout(startNextTrack, 500);
+      if (consecutiveErrors >= 5) {
+        outStream.destroy(err);
+        return;
+      }
+      retryTimer = setTimeout(startNextTrack, 500);
     });
   }
 

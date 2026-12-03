@@ -2,6 +2,7 @@
 
 const assert = require('assert');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const vm = require('vm');
 const { createIsolatedVmContext } = require('../src/decipher');
@@ -11,6 +12,17 @@ const {
   pbConcatChunks,
   pbParseMessage,
 } = require('../src/protobuf');
+const {
+  isAllowedYouTubeMediaUrl,
+  isDrcAudioFormat,
+  isOriginalAudioFormat,
+} = require('../src/video-downloader');
+const {
+  fetchValidated,
+  readResponseBytes,
+  isAllowedYouTubeApiUrl,
+  isAllowedThumbnailHost,
+} = require('../src/http-safe');
 const { parseArgs } = require('../bin/ytdlm');
 const {
   streamAudio,
@@ -20,6 +32,7 @@ const {
   clearDecipherCache,
   startServer,
   extractVideoId,
+  sanitizeFilename,
   normalizePlaybackSpeed,
   buildAtempoFilter,
   downloadVideo,
@@ -39,6 +52,11 @@ const {
   protobuf,
   webm,
 } = require('../src/index');
+
+const unhandledRejections = [];
+process.on('unhandledRejection', reason => {
+  unhandledRejections.push(reason);
+});
 
 async function runOfflineUnitTests() {
   console.log('=== [0/3] Running Deterministic Offline Engine Tests (Protobuf / UMP / WebM / Speed / Security) ===');
@@ -179,7 +197,19 @@ async function runOfflineUnitTests() {
   assert.strictEqual(okDemux.redirectUrl, okRedirect);
   assert.strictEqual(okDemux.sabrError, null);
 
-  // Security: HTTP Server hardening (default no-CORS, port:0 binding, 405, 414, track cap, timing-safe API key)
+  // Security: HTTP Server hardening (default no-CORS, port:0 binding, 405, 414, track cap, timing-safe API key, security headers, 500 masking, IPv6, DoS fix)
+  await assert.rejects(
+    () => startServer({ port: 0, host: '127.0.0.1', corsOrigin: 'http://a\r\nX-Injected: 1' }),
+    /Invalid corsOrigin/
+  );
+
+  // Offline createSabrAudioStream pre-init destroy must never trigger UnhandledPromiseRejection
+  const preInitAborted = streamAudio('00000000000', { guest: true });
+  preInitAborted.on('error', () => {});
+  preInitAborted.destroy();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(unhandledRejections.length, 0, 'Pre-init stream destroy must not emit unhandledRejection');
+
   const defaultSrv = await startServer({ port: 0, host: '127.0.0.1' });
   try {
     assert(defaultSrv.port > 0 && defaultSrv.port === defaultSrv.server.address().port);
@@ -187,7 +217,15 @@ async function runOfflineUnitTests() {
     const hRes = await fetch(`${defaultSrv.url}/health`);
     assert.strictEqual(hRes.status, 200);
     assert.strictEqual(hRes.headers.get('access-control-allow-origin'), null);
+    assert.strictEqual(hRes.headers.get('vary'), null);
     assert.strictEqual(hRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.strictEqual(hRes.headers.get('x-frame-options'), 'DENY');
+    assert.strictEqual(hRes.headers.get('referrer-policy'), 'no-referrer');
+    assert(
+      (hRes.headers.get('content-security-policy') || '').includes("default-src 'none'"),
+      'Expected CSP containing default-src none'
+    );
+    assert.strictEqual(hRes.headers.get('cache-control'), 'no-store');
 
     const postRes = await fetch(`${defaultSrv.url}/info?v=aqz-KE-bpKQ`, { method: 'POST' });
     assert.strictEqual(postRes.status, 405);
@@ -198,6 +236,26 @@ async function runOfflineUnitTests() {
 
     const longRes = await fetch(`${defaultSrv.url}/info?v=${'a'.repeat(4100)}`);
     assert.strictEqual(longRes.status, 414);
+
+    // Deterministic offline 500 error masking check (must not leak raw error/stack/paths)
+    const maskedErrRes = await fetch(`${defaultSrv.url}/playlist?list=invalid_not_a_playlist`);
+    assert.strictEqual(maskedErrRes.status, 500);
+    const maskedErrBody = await maskedErrRes.text();
+    assert.deepStrictEqual(JSON.parse(maskedErrBody), { error: 'Internal Server Error' });
+    assert(!maskedErrBody.includes('Invalid playlist'), '500 response must mask raw error details');
+    assert(!maskedErrBody.includes('src/') && !maskedErrBody.includes('src\\') && !maskedErrBody.includes('at '));
+
+    // Failed /stream must not trigger UnhandledPromiseRejection or crash server
+    const failedStreamRes = await fetch(`${defaultSrv.url}/stream?v=00000000000&guest=1`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.strictEqual(failedStreamRes.status, 500);
+    const failedStreamBody = await failedStreamRes.text();
+    assert.deepStrictEqual(JSON.parse(failedStreamBody), { error: 'Internal Server Error' });
+    await new Promise(r => setImmediate(r));
+    assert.strictEqual(unhandledRejections.length, 0, 'Failed /stream must not emit unhandledRejection');
+    const healthAfterStreamFail = await fetch(`${defaultSrv.url}/health`);
+    assert.strictEqual(healthAfterStreamFail.status, 200);
   } finally {
     await defaultSrv.close();
   }
@@ -220,12 +278,66 @@ async function runOfflineUnitTests() {
     });
     assert.strictEqual(okKeyRes.status, 200);
     assert.strictEqual(okKeyRes.headers.get('access-control-allow-origin'), 'http://localhost:3000');
+    assert.strictEqual(okKeyRes.headers.get('vary'), 'Origin');
     const bearerRes = await fetch(`${authSrv.url}/health`, {
       headers: { Authorization: 'Bearer test-secret-key' },
     });
     assert.strictEqual(bearerRes.status, 200);
   } finally {
     await authSrv.close();
+  }
+
+  // IPv6 host bracketing check
+  try {
+    const ipv6Srv = await startServer({ port: 0, host: '::1' });
+    try {
+      assert.strictEqual(ipv6Srv.url, `http://[::1]:${ipv6Srv.port}`);
+      const ipv6Res = await fetch(`${ipv6Srv.url}/health`);
+      assert.strictEqual(ipv6Res.status, 200);
+    } finally {
+      await ipv6Srv.close();
+    }
+  } catch (e) {
+    if (e.code !== 'EADDRNOTAVAIL' && e.code !== 'EAFNOSUPPORT') throw e;
+  }
+
+  // Security: SSRF host allowlist tightening & redirect/size-capped fetchValidated
+  assert.strictEqual(isAllowedYouTubeMediaUrl('https://1.2.3.4.bc.googleusercontent.com/x.jpg'), false);
+  assert.strictEqual(isAllowedYouTubeMediaUrl('https://evil.googleusercontent.com/x.jpg'), false);
+  assert.strictEqual(isAllowedYouTubeMediaUrl('https://i.ytimg.com/vi/abc/hqdefault.jpg'), true);
+  assert.strictEqual(isAllowedYouTubeMediaUrl('https://yt3.googleusercontent.com/abc'), true);
+  assert.strictEqual(isAllowedYouTubeMediaUrl('https://lh3.googleusercontent.com/abc'), true);
+  assert.strictEqual(isAllowedThumbnailHost('1.2.3.4.bc.googleusercontent.com'), false);
+  assert.strictEqual(isAllowedThumbnailHost('yt3.googleusercontent.com'), true);
+  assert.strictEqual(isAllowedYouTubeApiUrl('https://www.youtube.com/youtubei/v1/player'), true);
+  assert.strictEqual(isAllowedYouTubeApiUrl('http://www.youtube.com/youtubei/v1/player'), false);
+
+  const mockHttp = http.createServer((req, res) => {
+    if (req.url === '/redir') {
+      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+      res.end();
+    } else if (req.url === '/big') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(Buffer.alloc(2048, 0x41));
+    } else {
+      res.writeHead(200);
+      res.end('ok');
+    }
+  });
+  await new Promise(resolve => mockHttp.listen(0, '127.0.0.1', resolve));
+  try {
+    const mockBase = `http://127.0.0.1:${mockHttp.address().port}`;
+    await assert.rejects(
+      () => fetchValidated(`${mockBase}/redir`, {}, u => u.startsWith(mockBase)),
+      /Blocked redirect URL/
+    );
+    const bigResp = await fetch(`${mockBase}/big`);
+    await assert.rejects(
+      () => readResponseBytes(bigResp, 1024),
+      /Response exceeds size limit/
+    );
+  } finally {
+    await new Promise(resolve => mockHttp.close(resolve));
   }
 
   // Format expression parser (yt-dlp compatible)
@@ -459,6 +571,38 @@ async function runOfflineUnitTests() {
   assert.strictEqual(okTrackDemux.redirectUrl, okRedirect);
   assert.strictEqual(okTrackDemux.sabrError, false);
 
+  // Security & Bugfix regressions: Path traversal, Windows reserved names, ReDoS, xtags Base64, pbReadVarint boundary
+  const safeCon = sanitizeFilename('CON.webm', '', 251, 'webm');
+  assert.notStrictEqual(safeCon.toUpperCase(), 'CON.WEBM', `CON.webm must be prefixed: ${safeCon}`);
+  assert.strictEqual(safeCon, '_CON.webm');
+  assert.strictEqual(sanitizeFilename('NUL.live', '', 251, 'webm'), '_NUL.live.webm');
+  assert.doesNotThrow(() => sanitizeFilename('test', '', 251, '[bad'));
+  assert.strictEqual(sanitizeFilename('test', '', 251, '[bad'), 'test.opus');
+  const safeTravExt = sanitizeFilename('test', '', 251, '../../pwn');
+  assert.strictEqual(safeTravExt, 'test.opus');
+  assert(!safeTravExt.includes('..') && !safeTravExt.includes('/'));
+
+  const tplDotDot = renderOutputTemplate('./out/%(uploader)s%(title)s/file.%(ext)s', {
+    author: '..',
+    title: '..',
+    ext: 'webm',
+  });
+  assert(!tplDotDot.includes('/../') && !tplDotDot.includes('\\..\\'), `Template produced /../: ${tplDotDot}`);
+  assert(!tplDotDot.split(/[\\/]/).includes('..'), `Template has .. segment: ${tplDotDot}`);
+
+  const tRedos0 = Date.now();
+  const redosName = sanitizeFilename('a' + ' '.repeat(25000) + 'b');
+  const redosMs = Date.now() - tRedos0;
+  assert(redosMs < 200, `sanitizeFilename ReDoS regression: took ${redosMs}ms (>= 200ms)`);
+  assert(redosName.endsWith('.opus'));
+
+  // decodeXtagsText padded Base64 fix
+  assert.strictEqual(isDrcAudioFormat({ xtags: 'ZHJjPTE=' }), true);
+  assert.strictEqual(isOriginalAudioFormat({ xtags: 'YWNvbnQ9b3JpZ2luYWw=' }), true);
+
+  // pbReadVarint sub-message boundary fix (truncated varint must not read past end)
+  assert.strictEqual(pbParseMessage(new Uint8Array([0x08, 0x81, 0x02]), 0, 2), null);
+
   // Pure-JS muxer boundary & error handling (never throw on empty/invalid inputs)
   assert.strictEqual(muxer.parseWebmContainer(new Uint8Array(0)), null);
   assert.strictEqual(muxer.parseWebmContainer(new Uint8Array(24)), null);
@@ -467,7 +611,85 @@ async function runOfflineUnitTests() {
   assert.strictEqual(muxer.remuxWebmOpusToOggOpus(new Uint8Array([1, 2, 3])).ok, false);
   assert.strictEqual(muxer.finalizeWebmSingleTrack(new Uint8Array([1, 2, 3])).ok, false);
 
-  // CLI parseArgs: new video/audio/formats/playlist/subs commands, yt-dlp flags & backward compatibility
+  // Muxer fMP4 truncated mvhd/mfhd bounds checks (no FourCC mutation, clean error/handling)
+  const makeIsoTestBox = (type, payload) => {
+    const out = new Uint8Array(8 + payload.length);
+    new DataView(out.buffer).setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+  };
+  const truncMvhdMp4 = pbConcatChunks([
+    makeIsoTestBox('moov', pbConcatChunks([
+      makeIsoTestBox('mvhd', new Uint8Array(4)),
+      makeIsoTestBox('trak', new Uint8Array(0)),
+    ])),
+    makeIsoTestBox('moof', makeIsoTestBox('mfhd', new Uint8Array(8))),
+    makeIsoTestBox('mdat', new Uint8Array(4)),
+  ]);
+  const truncMvhdBefore = Buffer.from(truncMvhdMp4).toString('hex');
+  const truncMvhdRes = muxer.muxFmp4VideoAudio(truncMvhdMp4, truncMvhdMp4);
+  assert.strictEqual(truncMvhdRes.ok, false, 'Truncated mvhd must return { ok: false }');
+  assert.strictEqual(Buffer.from(truncMvhdMp4).toString('hex'), truncMvhdBefore, 'Input mvhd FourCC must not be mutated');
+
+  const truncMfhdMp4 = pbConcatChunks([
+    makeIsoTestBox('moov', pbConcatChunks([
+      makeIsoTestBox('mvhd', new Uint8Array(100)),
+      makeIsoTestBox('trak', new Uint8Array(0)),
+    ])),
+    makeIsoTestBox('moof', pbConcatChunks([
+      makeIsoTestBox('mfhd', new Uint8Array(0)),
+      makeIsoTestBox('traf', new Uint8Array(0)),
+    ])),
+    makeIsoTestBox('mdat', new Uint8Array(4)),
+  ]);
+  const truncMfhdRes = muxer.muxFmp4VideoAudio(truncMfhdMp4, truncMfhdMp4);
+  if (truncMfhdRes.ok) {
+    const outBuf = Buffer.from(truncMfhdRes.bytes);
+    const firstTraf = outBuf.indexOf(Buffer.from('traf'));
+    const secondTraf = firstTraf >= 0 ? outBuf.indexOf(Buffer.from('traf'), firstTraf + 4) : -1;
+    assert(firstTraf >= 0 && secondTraf > firstTraf, 'Truncated mfhd must not overwrite sibling traf FourCC');
+  } else {
+    assert.strictEqual(truncMfhdRes.ok, false);
+  }
+
+  // Muxer WebM header-only finalizeWebmSingleTrack & unknown-size Cluster multi-cluster parsing
+  const headerOnlyWebm = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x42, 0x86, 0x81, 0x01,
+    0x18, 0x53, 0x80, 0x67, 0xff,
+    0x16, 0x54, 0xae, 0x6b, 0x88,
+    0xae, 0x86, 0xd7, 0x81, 0x01, 0x83, 0x81, 0x02,
+  ]);
+  assert.strictEqual(muxer.finalizeWebmSingleTrack(headerOnlyWebm).ok, false);
+
+  const twoUnknownSizeClustersWebm = pbConcatChunks([
+    headerOnlyWebm,
+    new Uint8Array([
+      0x1f, 0x43, 0xb6, 0x75, 0xff,
+      0xe7, 0x81, 0x00,
+      0xa3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xaa,
+      0x1f, 0x43, 0xb6, 0x75, 0x8a,
+      0xe7, 0x81, 0x14,
+      0xa3, 0x85, 0x81, 0x00, 0x00, 0x80, 0xbb,
+    ]),
+  ]);
+  const parsedUnknownCluster = muxer.parseWebmContainer(twoUnknownSizeClustersWebm);
+  assert(parsedUnknownCluster && parsedUnknownCluster.blocks.length === 2, 'Unknown-size Cluster must not drop subsequent Clusters');
+  assert.strictEqual(parsedUnknownCluster.blocks[0].timeMs, 0);
+  assert.strictEqual(parsedUnknownCluster.blocks[1].timeMs, 20);
+
+  // CLI parseArgs: new video/audio/formats/playlist/subs commands, yt-dlp flags, security/validation & backward compatibility
+  const pServeDefaults = parseArgs(['serve']);
+  assert.strictEqual(pServeDefaults.command, 'serve');
+  assert.strictEqual(pServeDefaults.port, undefined);
+  assert.strictEqual(pServeDefaults.host, undefined);
+  assert.throws(() => parseArgs(['video', '-Q', '--guest', 'abc']), /Missing value/);
+  assert.throws(() => parseArgs(['info', '-n', 'abc']), /Invalid integer/);
+  assert.throws(() => parseArgs(['subs', '--sub-format', '../../pwn', 'abc']), /Invalid --sub-format/);
+  const pStream258 = parseArgs(['stream', '-f', '258', '--', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pStream258.command, 'stream');
+  assert.strictEqual(pStream258.itag, 258);
+  assert.deepStrictEqual(pStream258.positional, ['aqz-KE-bpKQ']);
   const pVideo = parseArgs(['video', '-Q', '1080p', '--no-audio', '--write-subs', '--sub-langs', 'en,vi', '--', 'aqz-KE-bpKQ']);
   assert.strictEqual(pVideo.command, 'video');
   assert.strictEqual(pVideo.quality, '1080p');
@@ -602,7 +824,7 @@ async function runVerification() {
       assert.strictEqual(healthResp.status, 200);
       const healthJson = await healthResp.json();
       assert.strictEqual(healthJson.ok, true);
-      assert.strictEqual(healthJson.version, '1.2.0');
+      assert.strictEqual(healthJson.version, '1.2.1');
 
       const infoResp = await fetch(`${baseUrl}/info?v=${testVideoId}&itag=251&guest=1&speed=1,50`);
       assert.strictEqual(infoResp.status, 200);
@@ -699,6 +921,7 @@ async function runVerification() {
     }
   } catch (err) {
     if (process.env.CI) {
+      assert.strictEqual(unhandledRejections.length, 0, 'Unexpected unhandledRejection during offline tests');
       console.warn(`[CI Notice] Skipping live YouTube CDN test on datacenter IP: ${err.message}`);
       console.log('\nALL OFFLINE YTDLM VERIFICATION TESTS PASSED IN CI!');
       return;
@@ -706,6 +929,7 @@ async function runVerification() {
     throw err;
   }
 
+  assert.strictEqual(unhandledRejections.length, 0, 'Unexpected unhandledRejection during verification');
   console.log('\nALL YTDLM VERIFICATION TESTS PASSED!');
 }
 

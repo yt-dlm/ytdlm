@@ -5,6 +5,16 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { getPlayerContext } = require('./decipher');
+const {
+  fetchValidated,
+  readResponseText,
+  readResponseJson,
+  isAllowedYouTubeApiUrl,
+} = require('./http-safe');
+
+const MAX_API_BYTES = 10 * 1024 * 1024;
+const WIN_RESERVED_NAME_RE =
+  /^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)/i;
 
 const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const TV_CLIENT_VERSION = '7.20260728.17.00';
@@ -71,9 +81,74 @@ function extractVideoId(input) {
   return null;
 }
 
+function trimEdgePunct(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && /[\s._-]/.test(str[start])) start++;
+  while (end > start && /[\s._-]/.test(str[end - 1])) end--;
+  return str.slice(start, end);
+}
+
+function trimTrailingPunct(str) {
+  let end = str.length;
+  while (end > 0 && /[\s._-]/.test(str[end - 1])) end--;
+  return str.slice(0, end);
+}
+
+function stripYouTubeSuffix(str) {
+  const trimmed = str.trimEnd();
+  const low = trimmed.toLowerCase();
+  let cut = trimmed.length;
+  if (low.endsWith('music')) {
+    let p = cut - 5;
+    while (p > 0 && /\s/.test(trimmed[p - 1])) p--;
+    if (low.slice(0, p).endsWith('youtube')) {
+      cut = p - 7;
+    } else {
+      return trimmed;
+    }
+  } else if (low.endsWith('youtube')) {
+    cut -= 7;
+  } else {
+    return trimmed;
+  }
+  while (cut > 0 && /\s/.test(trimmed[cut - 1])) cut--;
+  if (cut > 0 && trimmed[cut - 1] === '-') {
+    cut--;
+    while (cut > 0 && /\s/.test(trimmed[cut - 1])) cut--;
+    return trimmed.slice(0, cut);
+  }
+  return trimmed;
+}
+
+function stripTopicSuffix(str) {
+  const trimmed = str.trimEnd();
+  if (!trimmed.toLowerCase().endsWith('topic')) return trimmed;
+  let cut = trimmed.length - 5;
+  while (cut > 0 && /\s/.test(trimmed[cut - 1])) cut--;
+  if (cut > 0 && trimmed[cut - 1] === '-') {
+    cut--;
+    while (cut > 0 && /\s/.test(trimmed[cut - 1])) cut--;
+    return trimmed.slice(0, cut);
+  }
+  return trimmed;
+}
+
+function clampLimit(val, fallback, min = 1, max = 200) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (Number.isNaN(n)) return fallback;
+  if (!Number.isFinite(n)) return n > 0 ? max : min;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
 function sanitizeFilename(title, author = '', itag = 251, extOverride = null) {
-  let cleanTitle = (title || 'Audio Track').trim().replace(/\s*-\s*YouTube(\s*Music)?$/i, '');
-  let cleanAuthor = (author || '').trim().replace(/\s*-\s*Topic$/i, '');
+  let cleanTitle = stripYouTubeSuffix(
+    String(title || 'Audio Track').trim()
+  ).slice(0, 2048);
+  let cleanAuthor = stripTopicSuffix(
+    String(author || '').trim()
+  ).slice(0, 1024);
 
   const stripBadChars = s =>
     (s || '')
@@ -89,23 +164,28 @@ function sanitizeFilename(title, author = '', itag = 251, extOverride = null) {
     name = `${cleanAuthor} - ${cleanTitle}`;
   }
 
-  name = name
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .replace(/\s+/g, ' ')
-    .replace(/^[\s._-]+|[\s._-]+$/g, '');
-
-  if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(name)) {
-    name = `_${name}`;
-  }
+  name = trimEdgePunct(
+    name.replace(/[<>:"/\\|?*]/g, '_').replace(/\s+/g, ' ')
+  );
 
   if (Array.from(name).length > 150) {
-    name = Array.from(name).slice(0, 150).join('').replace(/^[\s._-]+|[\s._-]+$/g, '');
+    name = trimEdgePunct(Array.from(name).slice(0, 150).join(''));
   }
-  if (!name) name = 'Audio Track';
 
   const defaultExt = Number(itag) === 141 || Number(itag) === 140 ? 'm4a' : 'opus';
-  const ext = (extOverride || defaultExt).replace(/^\./, '');
-  name = name.replace(new RegExp(`\\.${ext}$`, 'i'), '').replace(/[\s._-]+$/, '');
+  const rawExt = typeof extOverride === 'string'
+    ? extOverride.trim().replace(/^\./, '')
+    : '';
+  const ext = /^[a-z0-9]{1,10}$/i.test(rawExt) ? rawExt : defaultExt;
+
+  const extSuffix = `.${ext.toLowerCase()}`;
+  if (name.toLowerCase().endsWith(extSuffix)) {
+    name = trimTrailingPunct(name.slice(0, name.length - extSuffix.length));
+  }
+  if (WIN_RESERVED_NAME_RE.test(name)) {
+    name = `_${name}`;
+  }
+  if (!name) name = 'Audio Track';
   return `${name}.${ext}`;
 }
 
@@ -116,16 +196,20 @@ let guestPoolRoundRobin = 0;
 
 async function fetchFreshGuestVisitorData() {
   try {
-    const resp = await fetch('https://www.youtube.com/sw.js_data', {
-      method: 'GET',
-      headers: {
-        'User-Agent': TV_USER_AGENT,
-        'Cache-Control': 'no-cache',
+    const resp = await fetchValidated(
+      'https://www.youtube.com/sw.js_data',
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': TV_USER_AGENT,
+          'Cache-Control': 'no-cache',
+        },
+        signal: AbortSignal.timeout(8000),
       },
-      signal: AbortSignal.timeout(8000),
-    });
+      isAllowedYouTubeApiUrl
+    );
     if (resp.ok) {
-      const text = await resp.text();
+      const text = await readResponseText(resp, MAX_API_BYTES);
       const m = text.match(/(Cg[st][a-zA-Z0-9_-]+)/);
       if (m && m[1]) {
         const token = m[1];
@@ -195,37 +279,45 @@ function clearStoredAuth() {
 }
 
 async function requestTvDeviceCode() {
-  const res = await fetch('https://www.youtube.com/o/oauth2/device/code', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(15000),
-    body: JSON.stringify({
-      client_id: TV_OAUTH.clientId,
-      scope: TV_OAUTH.scope,
-      device_id: crypto.randomUUID(),
-      device_model: 'YtTv',
-    }),
-  });
+  const res = await fetchValidated(
+    'https://www.youtube.com/o/oauth2/device/code',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        client_id: TV_OAUTH.clientId,
+        scope: TV_OAUTH.scope,
+        device_id: crypto.randomUUID(),
+        device_model: 'YtTv',
+      }),
+    },
+    isAllowedYouTubeApiUrl
+  );
   if (!res.ok) throw new Error(`OAuth device code failed: HTTP ${res.status}`);
-  return await res.json();
+  return await readResponseJson(res, MAX_API_BYTES);
 }
 
 async function pollTvDeviceToken(deviceCode, intervalSec = 5, maxWaitSec = 300) {
   const deadline = Date.now() + maxWaitSec * 1000;
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, intervalSec * 1000));
-    const res = await fetch('https://www.youtube.com/o/oauth2/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(15000),
-      body: JSON.stringify({
-        client_id: TV_OAUTH.clientId,
-        client_secret: TV_OAUTH.clientSecret,
-        code: deviceCode,
-        grant_type: 'http://oauth.net/grant_type/device/1.0',
-      }),
-    });
-    const data = await res.json();
+    const res = await fetchValidated(
+      'https://www.youtube.com/o/oauth2/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(15000),
+        body: JSON.stringify({
+          client_id: TV_OAUTH.clientId,
+          client_secret: TV_OAUTH.clientSecret,
+          code: deviceCode,
+          grant_type: 'http://oauth.net/grant_type/device/1.0',
+        }),
+      },
+      isAllowedYouTubeApiUrl
+    );
+    const data = await readResponseJson(res, MAX_API_BYTES);
     if (data.access_token) {
       const tokenObj = {
         access_token: data.access_token,
@@ -254,19 +346,23 @@ async function getValidTvAccessToken(explicitToken = null) {
   if (!stored.refresh_token) return stored.access_token || null;
 
   try {
-    const res = await fetch('https://www.youtube.com/o/oauth2/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(15000),
-      body: JSON.stringify({
-        client_id: TV_OAUTH.clientId,
-        client_secret: TV_OAUTH.clientSecret,
-        refresh_token: stored.refresh_token,
-        grant_type: 'refresh_token',
-      }),
-    });
+    const res = await fetchValidated(
+      'https://www.youtube.com/o/oauth2/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(15000),
+        body: JSON.stringify({
+          client_id: TV_OAUTH.clientId,
+          client_secret: TV_OAUTH.clientSecret,
+          refresh_token: stored.refresh_token,
+          grant_type: 'refresh_token',
+        }),
+      },
+      isAllowedYouTubeApiUrl
+    );
     if (res.ok) {
-      const data = await res.json();
+      const data = await readResponseJson(res, MAX_API_BYTES);
       if (data.access_token) {
         const updated = {
           access_token: data.access_token,
@@ -285,39 +381,46 @@ async function getValidTvAccessToken(explicitToken = null) {
 async function searchVideos(query, limit = 5) {
   const cleanQuery = String(query || '').replace(/^ytsearch\d*:/i, '').trim();
   if (!cleanQuery) return [];
+  const safeLimit = clampLimit(limit, 5, 1, 200);
 
   const guestVd = await getGuestVisitorData(false);
   const searchUrl = ['https://www.youtube.com/youtubei/v1/search', '?prettyPrint=false'].join('');
-  const res = await fetch(searchUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-YouTube-Client-Name': '1',
-      'X-YouTube-Client-Version': '2.20260728.01.00',
-      ...(guestVd ? { 'X-Goog-Visitor-Id': guestVd } : {}),
-      'User-Agent': WEB_USER_AGENT,
-    },
-    signal: AbortSignal.timeout(15000),
-    body: JSON.stringify({
-      context: {
-        client: {
-          clientName: 'WEB',
-          clientVersion: '2.20260728.01.00',
-          hl: 'en',
-          gl: 'US',
-          ...(guestVd ? { visitorData: guestVd } : {}),
-        },
+  const res = await fetchValidated(
+    searchUrl,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-YouTube-Client-Name': '1',
+        'X-YouTube-Client-Version': '2.20260728.01.00',
+        ...(guestVd ? { 'X-Goog-Visitor-Id': guestVd } : {}),
+        'User-Agent': WEB_USER_AGENT,
       },
-      query: cleanQuery,
-    }),
-  });
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20260728.01.00',
+            hl: 'en',
+            gl: 'US',
+            ...(guestVd ? { visitorData: guestVd } : {}),
+          },
+        },
+        query: cleanQuery,
+      }),
+    },
+    isAllowedYouTubeApiUrl
+  );
 
   if (!res.ok) return [];
-  const data = await res.json();
+  const data = await readResponseJson(res, MAX_API_BYTES);
   const results = [];
 
-  function walk(obj) {
-    if (!obj || typeof obj !== 'object' || results.length >= limit) return;
+  function walk(obj, depth = 0) {
+    if (depth > 64 || !obj || typeof obj !== 'object' || results.length >= safeLimit) {
+      return;
+    }
     if (obj.videoRenderer && obj.videoRenderer.videoId) {
       const vr = obj.videoRenderer;
       const title =
@@ -341,15 +444,15 @@ async function searchVideos(query, limit = 5) {
     }
     for (const v of Object.values(obj)) {
       if (Array.isArray(v)) {
-        for (const item of v) walk(item);
+        for (const item of v) walk(item, depth + 1);
       } else if (v && typeof v === 'object') {
-        walk(v);
+        walk(v, depth + 1);
       }
     }
   }
 
-  walk(data.contents);
-  return results.slice(0, limit);
+  walk(data.contents, 0);
+  return results.slice(0, safeLimit);
 }
 
 function parseDurationText(text) {
@@ -407,38 +510,43 @@ async function getPlaylist(playlistIdOrUrl, limit = 100) {
   if (!listId) {
     throw new Error(`Invalid playlist ID or URL: ${playlistIdOrUrl}`);
   }
+  const safeLimit = clampLimit(limit, 100, 1, 200);
   const guestVd = await getGuestVisitorData(false);
   const browseUrl = [
     'https://www.youtube.com/youtubei/v1/browse',
     '?prettyPrint=false',
   ].join('');
-  const res = await fetch(browseUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-YouTube-Client-Name': '1',
-      'X-YouTube-Client-Version': '2.20260728.01.00',
-      ...(guestVd ? { 'X-Goog-Visitor-Id': guestVd } : {}),
-      'User-Agent': WEB_USER_AGENT,
-    },
-    signal: AbortSignal.timeout(15000),
-    body: JSON.stringify({
-      context: {
-        client: {
-          clientName: 'WEB',
-          clientVersion: '2.20260728.01.00',
-          hl: 'en',
-          gl: 'US',
-          ...(guestVd ? { visitorData: guestVd } : {}),
-        },
+  const res = await fetchValidated(
+    browseUrl,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-YouTube-Client-Name': '1',
+        'X-YouTube-Client-Version': '2.20260728.01.00',
+        ...(guestVd ? { 'X-Goog-Visitor-Id': guestVd } : {}),
+        'User-Agent': WEB_USER_AGENT,
       },
-      browseId: listId.startsWith('VL') ? listId : `VL${listId}`,
-    }),
-  });
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20260728.01.00',
+            hl: 'en',
+            gl: 'US',
+            ...(guestVd ? { visitorData: guestVd } : {}),
+          },
+        },
+        browseId: listId.startsWith('VL') ? listId : `VL${listId}`,
+      }),
+    },
+    isAllowedYouTubeApiUrl
+  );
   if (!res.ok) {
     throw new Error(`InnerTube playlist HTTP ${res.status}`);
   }
-  const data = await res.json();
+  const data = await readResponseJson(res, MAX_API_BYTES);
   const title =
     data?.header?.playlistHeaderRenderer?.title?.simpleText ||
     data?.header?.pageHeaderRenderer?.pageTitle ||
@@ -448,7 +556,7 @@ async function getPlaylist(playlistIdOrUrl, limit = 100) {
   const seen = new Set();
 
   function addItem(item) {
-    if (!item.videoId || seen.has(item.videoId) || items.length >= limit) return;
+    if (!item.videoId || seen.has(item.videoId) || items.length >= safeLimit) return;
     seen.add(item.videoId);
     items.push({
       videoId: item.videoId,
@@ -461,8 +569,10 @@ async function getPlaylist(playlistIdOrUrl, limit = 100) {
     });
   }
 
-  function walkPlaylist(obj) {
-    if (!obj || typeof obj !== 'object' || items.length >= limit) return;
+  function walkPlaylist(obj, depth = 0) {
+    if (depth > 64 || !obj || typeof obj !== 'object' || items.length >= safeLimit) {
+      return;
+    }
     const pvr = obj.playlistVideoRenderer || obj.playlistPanelVideoRenderer;
     if (pvr && pvr.videoId) {
       addItem({
@@ -502,14 +612,14 @@ async function getPlaylist(playlistIdOrUrl, limit = 100) {
     }
     for (const v of Object.values(obj)) {
       if (Array.isArray(v)) {
-        for (const item of v) walkPlaylist(item);
+        for (const item of v) walkPlaylist(item, depth + 1);
       } else if (v && typeof v === 'object') {
-        walkPlaylist(v);
+        walkPlaylist(v, depth + 1);
       }
     }
   }
 
-  walkPlaylist(data.contents);
+  walkPlaylist(data.contents, 0);
   return { playlistId: listId, title, count: items.length, items };
 }
 
@@ -574,17 +684,21 @@ async function fetchTvPlayer(videoId, { guest = true, accessToken = null, sts = 
   };
 
   const playerUrl = ['https://www.youtube.com/youtubei/v1/player', '?prettyPrint=false'].join('');
-  const res = await fetch(playerUrl, {
-    method: 'POST',
-    headers,
-    signal: AbortSignal.timeout(15000),
-    body: JSON.stringify(payload),
-  });
+  const res = await fetchValidated(
+    playerUrl,
+    {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify(payload),
+    },
+    isAllowedYouTubeApiUrl
+  );
 
   if (!res.ok) {
     throw new Error(`InnerTube TVHTML5 HTTP ${res.status}`);
   }
-  return await res.json();
+  return await readResponseJson(res, MAX_API_BYTES);
 }
 
 async function fetchOembedMeta(videoId) {
@@ -595,9 +709,13 @@ async function fetchOembedMeta(videoId) {
       encodeURIComponent(watchUrl),
       '&format=json',
     ].join('');
-    const res = await fetch(oembedUrl, { signal: AbortSignal.timeout(10000) });
+    const res = await fetchValidated(
+      oembedUrl,
+      { signal: AbortSignal.timeout(10000) },
+      isAllowedYouTubeApiUrl
+    );
     if (res.ok) {
-      return await res.json();
+      return await readResponseJson(res, MAX_API_BYTES);
     }
   } catch (e) {}
   return null;

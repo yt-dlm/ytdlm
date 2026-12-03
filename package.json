@@ -1,6 +1,6 @@
 {
   "name": "@ytdlm/ytdlm",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Real-time SABR UMP WebM/Opus audio streaming & seekable downloading library, CLI, and HTTP gateway (Node.js, Python, Java, Rust).",
   "author": "yt-dlm",
   "homepage": "https://github.com/yt-dlm/ytdlm#readme",
@@ -27,6 +27,7 @@
     "LICENSE",
     "DISCLAIMER.md",
     "CONTRIBUTING.md",
+    "SECURITY.md",
     "README.md"
   ],
   "scripts": {

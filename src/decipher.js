@@ -1,6 +1,14 @@
 'use strict';
 
 const vm = require('vm');
+const {
+  fetchValidated,
+  readResponseText,
+  isAllowedYouTubeApiUrl,
+} = require('./http-safe');
+
+const PLAYER_HASH_RE = /^[a-zA-Z0-9_-]{8}$/;
+const MAX_PLAYER_JS_BYTES = 10 * 1024 * 1024;
 
 const WEB_USER_AGENT = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
@@ -107,7 +115,12 @@ const VM_BOOTSTRAP_CODE = [
   'const __b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +',
   '  "abcdefghijklmnopqrstuvwxyz0123456789+/";',
   'function atobPoly(str) {',
-  '  const s = String(str).replace(/[=\\s]+$/g, "");',
+  '  const raw = String(str);',
+  '  let end = raw.length;',
+  '  while (end > 0 && /[=\\s]/.test(raw[end - 1])) {',
+  '    end--;',
+  '  }',
+  '  const s = raw.slice(0, end);',
   '  let out = "";',
   '  for (let i = 0; i < s.length; i += 4) {',
   '    const c1 = __b64.indexOf(s[i]);',
@@ -182,7 +195,7 @@ const VM_BOOTSTRAP_CODE = [
   'globalThis.CustomEvent = function () {};',
   'globalThis.Node = function () {};',
   'globalThis.XMLHttpRequest = function () {};',
-  'globalThis.fetch = () => Promise.resolve();',
+  'globalThis.fetch = () => new Promise(() => {});',
   'globalThis.setTimeout = () => 0;',
   'globalThis.clearTimeout = () => {};',
   'globalThis.setInterval = () => 0;',
@@ -296,6 +309,7 @@ function clearDecipherCache() {
 function createIsolatedVmContext() {
   const ctx = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate',
   });
   ctx.__ua = WEB_USER_AGENT;
   ctx.__watch = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
@@ -314,30 +328,47 @@ async function getPlayerContext(forceRefresh = false) {
   loadingPromise = (async () => {
     let playerHash = '5203c085';
     try {
-      const iframeRes = await fetch('https://www.youtube.com/iframe_api', {
-        headers: { 'User-Agent': WEB_USER_AGENT },
-        signal: AbortSignal.timeout(8000),
-      });
+      const iframeUrl = 'https://www.youtube.com/iframe_api';
+      const iframeRes = await fetchValidated(
+        iframeUrl,
+        {
+          headers: { 'User-Agent': WEB_USER_AGENT },
+          signal: AbortSignal.timeout(8000),
+        },
+        isAllowedYouTubeApiUrl
+      );
       if (iframeRes.ok) {
-        const text = await iframeRes.text();
-        const m = text.match(/player\\\/([a-zA-Z0-9_-]{8})\\\//) || text.match(/player\/([a-zA-Z0-9_-]{8})\//);
-        if (m && m[1]) playerHash = m[1];
+        const text = await readResponseText(iframeRes, MAX_PLAYER_JS_BYTES);
+        const m =
+          text.match(/player\\\/([a-zA-Z0-9_-]{8})\\\//) ||
+          text.match(/player\/([a-zA-Z0-9_-]{8})\//);
+        if (m && m[1] && PLAYER_HASH_RE.test(m[1])) {
+          playerHash = m[1];
+        }
       }
     } catch (e) {}
+
+    if (!PLAYER_HASH_RE.test(playerHash)) {
+      throw new Error('Invalid YouTube player hash');
+    }
 
     const baseJsUrl = [
       'https://www.youtube.com/s/player/',
       playerHash,
       '/player_ias.vflset/en_US/base.js',
     ].join('');
-    const res = await fetch(baseJsUrl, {
-      headers: { 'User-Agent': WEB_USER_AGENT },
-      signal: AbortSignal.timeout(12000),
-    });
+    const res = await fetchValidated(
+      baseJsUrl,
+      {
+        headers: { 'User-Agent': WEB_USER_AGENT },
+        signal: AbortSignal.timeout(12000),
+      },
+      isAllowedYouTubeApiUrl
+    );
     if (!res.ok) {
       throw new Error(`Player script HTTP ${res.status}`);
     }
-    const baseJs = await res.text();
+    const baseJs = await readResponseText(res, MAX_PLAYER_JS_BYTES);
 
     const stsMatch = baseJs.match(/signatureTimestamp\s*:\s*(\d+)/);
     const sts = stsMatch ? Number(stsMatch[1]) : 20732;

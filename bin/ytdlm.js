@@ -31,8 +31,24 @@ const {
 } = require('../src/index');
 
 const AUDIO_ITAG_STRS = new Set([
-  '251', '250', '249', '774', '141', '140', '139',
+  '139', '140', '141', '171', '249', '250', '251',
+  '256', '258', '328', '380', '773', '774',
 ]);
+const VALID_SUB_FORMATS = new Set(['srt', 'vtt', 'json3']);
+const VALID_AUDIO_FORMATS = new Set(['webm', 'opus', 'ogg', 'm4a']);
+const VALID_CONTAINERS = new Set(['auto', 'webm', 'mp4']);
+
+function parseStrictInt(raw, flagName, min, max) {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`Invalid integer for ${flagName}: ${raw}`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`Out of range for ${flagName}: ${raw}`);
+  }
+  return n;
+}
 
 function printHelp() {
   const lines = [
@@ -61,7 +77,7 @@ function printHelp() {
     '  --merge-output-format  Alias for --container',
     '  --no-audio             Download video only',
     '  -x, --extract-audio    Download audio only',
-    '  --audio-format <fmt>   webm|opus|ogg|m4a',
+    '  --audio-format <fmt>   webm|opus|ogg',
     '  --ogg-opus             Remux audio to Ogg Opus',
     '  --audio-track <lang>   Select audio track/lang',
     '  --no-premium           Disable Premium priority',
@@ -168,8 +184,8 @@ function parseArgs(argv) {
     limit: 5,
     limitSet: false,
     maxDownloads: null,
-    port: 8787,
-    host: '127.0.0.1',
+    port: undefined,
+    host: undefined,
     help: false,
     version: false,
   };
@@ -208,7 +224,30 @@ function parseArgs(argv) {
       a = raw.slice(0, idx);
       inlineVal = raw.slice(idx + 1);
     }
-    const takeVal = () => (inlineVal !== null ? inlineVal : (argv[++i] || ''));
+    const takeVal = (flagName, allowDash = false) => {
+      if (inlineVal !== null) {
+        if (
+          inlineVal === '' ||
+          inlineVal === '--' ||
+          (inlineVal.startsWith('-') && !(allowDash && inlineVal === '-'))
+        ) {
+          throw new Error(`Missing value for ${flagName}`);
+        }
+        return inlineVal;
+      }
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for ${flagName}`);
+      }
+      const next = argv[i + 1];
+      if (
+        next === '--' ||
+        (next.startsWith('-') && !(allowDash && next === '-'))
+      ) {
+        throw new Error(`Missing value for ${flagName}`);
+      }
+      i++;
+      return next;
+    };
 
     if (a === '-h' || a === '--help') {
       args.help = true;
@@ -261,47 +300,57 @@ function parseArgs(argv) {
     } else if (a === '--skip-download') {
       args.skipDownload = true;
     } else if (a === '-o' || a === '--output') {
-      args.output = takeVal() || null;
+      args.output = takeVal(a, true);
     } else if (a === '-f' || a === '--format' || a === '--itag') {
-      const val = takeVal();
-      args.formatExpr = val || null;
+      const val = takeVal(a);
+      args.formatExpr = val;
       args.itag = AUDIO_ITAG_STRS.has(val) ? Number(val) : null;
     } else if (a === '-Q' || a === '--quality') {
-      args.quality = takeVal() || null;
+      args.quality = takeVal(a);
     } else if (a === '--container' || a === '--merge-output-format') {
-      args.container = (takeVal() || 'auto').toLowerCase();
+      const ct = takeVal(a).toLowerCase();
+      if (!VALID_CONTAINERS.has(ct)) {
+        throw new Error(`Invalid --container: ${ct}`);
+      }
+      args.container = ct;
     } else if (a === '--audio-format') {
-      const af = (takeVal() || '').toLowerCase();
-      args.audioFormat = af || null;
+      const af = takeVal(a).toLowerCase();
+      if (!VALID_AUDIO_FORMATS.has(af)) {
+        throw new Error(`Invalid --audio-format: ${af}`);
+      }
+      args.audioFormat = af;
       if (af === 'opus' || af === 'ogg') args.remuxOggOpus = true;
     } else if (a === '--audio-track') {
-      args.audioTrack = takeVal() || null;
+      args.audioTrack = takeVal(a);
     } else if (a === '--sub-langs' || a === '--sub-lang') {
-      const sl = takeVal();
-      args.subLangs = sl
-        ? sl.split(',').map(s => s.trim()).filter(Boolean)
-        : null;
+      const sl = takeVal(a);
+      const parts = sl.split(',').map(s => s.trim()).filter(Boolean);
+      args.subLangs = parts.length > 0 ? parts : null;
     } else if (a === '--sub-format') {
-      args.subFormat = (takeVal() || 'srt').toLowerCase();
+      const sf = takeVal(a).toLowerCase();
+      if (!VALID_SUB_FORMATS.has(sf)) {
+        throw new Error(`Invalid --sub-format: ${sf}`);
+      }
+      args.subFormat = sf;
     } else if (a === '--playlist-items') {
-      args.playlistItems = takeVal() || null;
+      args.playlistItems = takeVal(a);
     } else if (a === '--download-archive') {
-      args.downloadArchive = takeVal() || null;
+      args.downloadArchive = takeVal(a);
     } else if (a === '--start' || a === '--start-ms') {
-      args.startMs = Number(takeVal() || 0);
+      args.startMs = parseStrictInt(takeVal(a), a, 0, Number.MAX_SAFE_INTEGER);
     } else if (a === '--speed' || a === '--rate') {
-      args.speed = takeVal() || 1.0;
+      args.speed = takeVal(a);
     } else if (a === '-n' || a === '--limit') {
-      args.limit = Number(takeVal() || 5);
+      args.limit = parseStrictInt(takeVal(a), a, 1, 10000);
       args.limitSet = true;
     } else if (a === '--max-downloads') {
-      const md = Number(takeVal() || 0);
-      args.maxDownloads = md > 0 ? md : null;
-      if (!args.limitSet && md > 0) args.limit = md;
+      const md = parseStrictInt(takeVal(a), a, 1, 100000);
+      args.maxDownloads = md;
+      if (!args.limitSet) args.limit = md;
     } else if (a === '-p' || a === '--port') {
-      args.port = Number(takeVal() || 8787);
+      args.port = parseStrictInt(takeVal(a), a, 0, 65535);
     } else if (a === '--host') {
-      args.host = takeVal() || '127.0.0.1';
+      args.host = takeVal(a);
     } else if (raw.startsWith('-')) {
       continue;
     } else if (
@@ -449,6 +498,9 @@ function buildVideoOptions(args, log) {
 }
 
 async function runAudioDownload(target, args, log) {
+  if (args.audioFormat === 'm4a') {
+    throw new Error('m4a audio-only unsupported; use webm/opus/ogg');
+  }
   const wantRemux = Boolean(
     args.remuxOggOpus ||
     args.audioFormat === 'opus' ||
@@ -461,7 +513,7 @@ async function runAudioDownload(target, args, log) {
       : 'opus';
 
   let outTarget = args.output;
-  if (!outTarget || outTarget.includes('%(')) {
+  if (!outTarget || outTarget.includes('%(') || isDirPath(outTarget)) {
     const info = await getInfo(target, {
       itag: args.itag,
       guest: args.guest,
@@ -478,6 +530,9 @@ async function runAudioDownload(target, args, log) {
       acodec: 'Opus',
     };
     outTarget = resolveCliPath(outTarget, meta);
+  }
+  if (outTarget && outTarget !== '-') {
+    fs.mkdirSync(path.dirname(path.resolve(outTarget)), { recursive: true });
   }
 
   log(`[ytdlm] Resolving SABR UMP audio for: ${target}`);
@@ -565,9 +620,11 @@ async function runGetOrSkip(target, args, log) {
     });
     const ext = args.audioFormat === 'ogg'
       ? 'ogg'
-      : args.audioFormat === 'm4a'
-        ? 'm4a'
-        : 'opus';
+      : args.audioFormat === 'webm'
+        ? 'webm'
+        : args.audioFormat === 'm4a'
+          ? 'm4a'
+          : 'opus';
     meta = {
       videoId: media.videoId,
       title: media.title,
@@ -663,7 +720,13 @@ async function runPlaylistCommand(target, args, log) {
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`\n[ytdlm error] ${err.message || err}\n`);
+    process.exit(1);
+  }
   if (args.version) {
     console.log(`v${pkg.version}`);
     process.exit(0);
@@ -718,7 +781,10 @@ async function main() {
     }
 
     if (args.command === 'serve') {
-      const srv = await startServer({ port: args.port, host: args.host });
+      const srvOpts = {};
+      if (args.port !== undefined) srvOpts.port = args.port;
+      if (args.host !== undefined) srvOpts.host = args.host;
+      const srv = await startServer(srvOpts);
       log(`[ytdlm] Server listening on ${srv.url}`);
       log(`  - Stream   : ${srv.url}/stream?v=aqz-KE-bpKQ`);
       log(`  - Info     : ${srv.url}/info?v=aqz-KE-bpKQ`);
@@ -771,8 +837,11 @@ async function main() {
         format: args.subFormat || 'srt',
         guest: args.guest,
       };
-      if (args.output === '-') {
-        const subs = await getSubtitles(target, subOpts);
+      const writeSubsStdout = async media => {
+        const subs = await getSubtitles(media ? media.videoId : target, {
+          ...subOpts,
+          ...(media ? { _media: media } : {}),
+        });
         if (args.json) {
           console.log(JSON.stringify(subs, null, 2));
         } else if (subs.length > 0) {
@@ -780,6 +849,9 @@ async function main() {
         } else {
           log('[ytdlm] No matching subtitles found.');
         }
+      };
+      if (args.output === '-') {
+        await writeSubsStdout(null);
         return;
       }
       const media = await resolveMediaFormats(target, { guest: args.guest });
@@ -790,6 +862,10 @@ async function main() {
         ext: subOpts.format,
         itag: 0,
       });
+      if (basePath === '-') {
+        await writeSubsStdout(media);
+        return;
+      }
       const written = await downloadSubtitles(media.videoId, basePath, {
         ...subOpts,
         _media: media,
@@ -869,6 +945,10 @@ async function main() {
         },
       });
 
+      if (typeof liveStream.getInfo === 'function') {
+        liveStream.getInfo().catch(() => {});
+      }
+
       liveStream.once('info', ctx => {
         const kbps = Math.round(ctx.bitrate / 1000);
         const meta = `${ctx.durationSec}s, itag=${ctx.itag}`;
@@ -890,7 +970,9 @@ async function main() {
           liveStream.on('end', resolve);
           liveStream.pipe(process.stdout);
         } else {
-          const fileStream = fs.createWriteStream(path.resolve(outPath));
+          const resolvedOut = path.resolve(outPath);
+          fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+          const fileStream = fs.createWriteStream(resolvedOut);
           fileStream.on('error', reject);
           fileStream.on('finish', () => {
             if (!args.quiet) process.stderr.write('\n');

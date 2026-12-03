@@ -124,12 +124,24 @@ function encodeEbmlUInt(id, num) {
   return encodeEbmlElement(id, encodeEbmlUIntPayload(num));
 }
 
+const MATROSKA_LEVEL1_IDS = new Set([
+  0x1f43b675,
+  0x1c53bb6b,
+  0x114d9b74,
+  0x1549a966,
+  0x1654ae6b,
+  0x1254c367,
+  0x1941a469,
+]);
+
 function readEbmlUInt(bytes, start, end) {
+  const len = end - start;
+  if (len <= 0 || len > 8 || start < 0 || end > bytes.length) return 0;
   let v = 0;
   for (let i = start; i < end; i++) {
     v = v * 256 + bytes[i];
   }
-  return v;
+  return Number.isFinite(v) ? v : 0;
 }
 
 function concatU8(arrays) {
@@ -279,6 +291,7 @@ function parseWebmContainer(input) {
     const dataEnd = elSz.isUnknown
       ? segDataEnd
       : Math.min(segDataEnd, dataStart + elSz.value);
+    let nextPos = dataEnd;
 
     if (elId.id === 0x1549a966) {
       let cPos = dataStart;
@@ -293,7 +306,7 @@ function parseWebmContainer(input) {
           : Math.min(dataEnd, cDataStart + cSz.value);
         if (cId.id === 0x2ad7b1) {
           const sc = readEbmlUInt(bytes, cDataStart, cDataEnd);
-          if (sc > 0) timecodeScaleNs = sc;
+          if (sc > 0 && Number.isFinite(sc)) timecodeScaleNs = sc;
         }
         if (cDataEnd <= cPos) break;
         cPos = cDataEnd;
@@ -357,6 +370,9 @@ function parseWebmContainer(input) {
       while (cPos < dataEnd) {
         const cId = readEbmlId(bytes, cPos);
         if (!cId) break;
+        if (elSz.isUnknown && MATROSKA_LEVEL1_IDS.has(cId.id)) {
+          break;
+        }
         const cSz = readEbmlVint(bytes, cPos + cId.length);
         if (!cSz) break;
         const cDataStart = cPos + cId.length + cSz.length;
@@ -370,16 +386,18 @@ function parseWebmContainer(input) {
           const blk = parseBlockFrames(bytes, cDataStart, cDataEnd);
           if (blk) {
             const absTimeMs = Math.round(((clusterTc + blk.relTc) * timecodeScaleNs) / 1000000);
-            blocks.push({
-              trackNumber: blk.trackNumber,
-              timeMs: Math.max(0, absTimeMs),
-              flags: blk.flags,
-              isKeyframe: (blk.flags & 0x80) !== 0,
-              frames: blk.frames,
-              rawPayload: blk.rawPayload,
-              discardPadding: 0,
-              blockDuration: null,
-            });
+            if (Number.isFinite(absTimeMs)) {
+              blocks.push({
+                trackNumber: blk.trackNumber,
+                timeMs: Math.max(0, absTimeMs),
+                flags: blk.flags,
+                isKeyframe: (blk.flags & 0x80) !== 0,
+                frames: blk.frames,
+                rawPayload: blk.rawPayload,
+                discardPadding: 0,
+                blockDuration: null,
+              });
+            }
           }
         } else if (cId.id === 0xa0) {
           let blk = null;
@@ -402,36 +420,41 @@ function parseWebmContainer(input) {
             } else if (bgId.id === 0x75a2) {
               let val = 0;
               const len = bgDataEnd - bgDataStart;
-              if (len > 0) {
+              if (len > 0 && len <= 8) {
                 val = bytes[bgDataStart] >= 0x80 ? bytes[bgDataStart] - 256 : bytes[bgDataStart];
                 for (let i = 1; i < len; i++) val = val * 256 + bytes[bgDataStart + i];
               }
-              discardPadding = val;
+              discardPadding = Number.isFinite(val) ? val : 0;
             }
             if (bgDataEnd <= bgPos) break;
             bgPos = bgDataEnd;
           }
           if (blk) {
             const absTimeMs = Math.round(((clusterTc + blk.relTc) * timecodeScaleNs) / 1000000);
-            blocks.push({
-              trackNumber: blk.trackNumber,
-              timeMs: Math.max(0, absTimeMs),
-              flags: blk.flags,
-              isKeyframe: (blk.flags & 0x80) !== 0,
-              frames: blk.frames,
-              rawPayload: blk.rawPayload,
-              discardPadding,
-              blockDuration,
-            });
+            if (Number.isFinite(absTimeMs)) {
+              blocks.push({
+                trackNumber: blk.trackNumber,
+                timeMs: Math.max(0, absTimeMs),
+                flags: blk.flags,
+                isKeyframe: (blk.flags & 0x80) !== 0,
+                frames: blk.frames,
+                rawPayload: blk.rawPayload,
+                discardPadding,
+                blockDuration,
+              });
+            }
           }
         }
         if (cDataEnd <= cPos) break;
         cPos = cDataEnd;
       }
+      if (elSz.isUnknown) {
+        nextPos = cPos;
+      }
     }
 
-    if (dataEnd <= pos) break;
-    pos = dataEnd;
+    if (nextPos <= pos) break;
+    pos = nextPos;
   }
 
   return { ebmlHeader, timecodeScaleNs, tracks, blocks };
@@ -488,6 +511,9 @@ function getOpusPacketSamples48k(packet) {
 
 function buildOggPage(headerType, granulePosBigInt, serial, pageSeq, segments, payloadChunks) {
   const segCount = segments.length;
+  if (segCount > 255) {
+    throw new Error('Ogg page segment count exceeds 255');
+  }
   let payloadLen = 0;
   for (const c of payloadChunks) payloadLen += c.length;
 
@@ -566,6 +592,34 @@ function packetToLacing(len) {
   return segs;
 }
 
+function writePacketPages(pages, packet, firstHeaderType, granulePos, serial, seqRef) {
+  const segs = packetToLacing(packet.length);
+  if (segs.length <= 255) {
+    pages.push(
+      buildOggPage(firstHeaderType, granulePos, serial, seqRef.value++, segs, [packet])
+    );
+    return;
+  }
+  let dataOff = 0;
+  let segIdx = 0;
+  while (segIdx < segs.length) {
+    const take = Math.min(255, segs.length - segIdx);
+    const pageSegs = segs.slice(segIdx, segIdx + take);
+    let chunkBytes = 0;
+    for (const s of pageSegs) chunkBytes += s;
+    const isFirst = segIdx === 0;
+    const isLast = segIdx + take >= segs.length;
+    const hType = isFirst ? firstHeaderType : 0x01;
+    const gPos = isLast ? granulePos : 0xffffffffffffffffn;
+    const chunk = packet.subarray(dataOff, dataOff + chunkBytes);
+    pages.push(
+      buildOggPage(hType, gPos, serial, seqRef.value++, pageSegs, [chunk])
+    );
+    dataOff += chunkBytes;
+    segIdx += take;
+  }
+}
+
 function remuxWebmOpusToOggOpus(webmInput, meta = {}) {
   try {
     const parsed = parseWebmContainer(webmInput);
@@ -632,11 +686,12 @@ function remuxWebmOpusToOggOpus(webmInput, meta = {}) {
 
     const serial = (Date.now() ^ 0x5954444c) >>> 0;
     const pages = [];
-    let pageSeq = 0;
+    const seqRef = { value: 0 };
 
-    pages.push(buildOggPage(0x02, 0n, serial, pageSeq++, packetToLacing(opusHead.length), [opusHead]));
+    writePacketPages(pages, opusHead, 0x02, 0n, serial, seqRef);
     const opusTags = buildOpusTagsPacket(meta);
-    pages.push(buildOggPage(0x00, 0n, serial, pageSeq++, packetToLacing(opusTags.length), [opusTags]));
+    writePacketPages(pages, opusTags, 0x00, 0n, serial, seqRef);
+    let pageSeq = seqRef.value;
 
     let granule = 0n;
     let curSegs = [];
@@ -994,6 +1049,9 @@ function finalizeWebmSingleTrack(webmInput) {
     const blocks = parsed.blocks
       .filter(b => b.trackNumber === track.trackNumber)
       .map(b => ({ ...b, outTrack: 1 }));
+    if (blocks.length === 0) {
+      return { ok: false, error: 'EMPTY_TRACK_BLOCKS' };
+    }
     const assembled = assembleWebmFromTracksAndBlocks(parsed.ebmlHeader, trackEntries, blocks, 1);
     return { ok: true, bytes: assembled.bytes, durationMs: assembled.durationMs };
   } catch (err) {
@@ -1023,7 +1081,7 @@ function parseIsoBoxes(bytes, start = 0, end = bytes.length) {
     } else if (size === 0) {
       size = end - pos;
     }
-    if (size < hdrSize || pos + size > end) break;
+    if (!Number.isSafeInteger(size) || size < hdrSize || size > end - pos) break;
     boxes.push({
       type,
       start: pos,
@@ -1056,30 +1114,41 @@ function getTrakTimescale(bytes, trakBox) {
   const mdiaKids = parseIsoBoxes(bytes, mdia.dataStart, mdia.dataEnd);
   const mdhd = mdiaKids.find(b => b.type === 'mdhd');
   if (!mdhd) return 1000;
+  const payLen = mdhd.dataEnd - mdhd.dataStart;
+  if (payLen < 1) return 1000;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = bytes[mdhd.dataStart];
-  return version === 1
-    ? dv.getUint32(mdhd.dataStart + 20, false)
-    : dv.getUint32(mdhd.dataStart + 12, false);
+  if (version === 1) {
+    if (payLen < 24) return 1000;
+    return dv.getUint32(mdhd.dataStart + 20, false);
+  }
+  if (payLen < 16) return 1000;
+  return dv.getUint32(mdhd.dataStart + 12, false);
 }
 
 function cloneAndSetTrakId(bytes, trakBox, newTrackId) {
   const copy = bytes.slice(trakBox.start, trakBox.end);
-  const children = parseIsoBoxes(copy, 8, copy.length);
+  const hdrLen = trakBox.dataStart - trakBox.start;
+  const children = parseIsoBoxes(copy, hdrLen, copy.length);
   const tkhd = children.find(b => b.type === 'tkhd');
-  if (tkhd) {
+  if (tkhd && tkhd.dataEnd - tkhd.dataStart >= 1) {
     const dv = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
     const version = copy[tkhd.dataStart];
-    const idOff = version === 1 ? tkhd.dataStart + 20 : tkhd.dataStart + 12;
-    dv.setUint32(idOff, newTrackId, false);
+    const relOff = version === 1 ? 20 : 12;
+    if (tkhd.dataEnd - tkhd.dataStart >= relOff + 4) {
+      dv.setUint32(tkhd.dataStart + relOff, newTrackId, false);
+    }
   }
   return copy;
 }
 
 function cloneAndSetTrexId(bytes, trexBox, newTrackId) {
+  const payLen = trexBox.dataEnd - trexBox.dataStart;
+  if (payLen < 8) return buildDefaultTrex(newTrackId);
   const copy = bytes.slice(trexBox.start, trexBox.end);
+  const hdrLen = trexBox.dataStart - trexBox.start;
   const dv = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
-  dv.setUint32(12, newTrackId, false);
+  dv.setUint32(hdrLen + 4, newTrackId, false);
   return copy;
 }
 
@@ -1102,32 +1171,44 @@ function extractFmp4Fragments(bytes, trackId, timescale) {
     if (top[i].type === 'moof' && i + 1 < top.length && top[i + 1].type === 'mdat') {
       const moofCopy = bytes.slice(top[i].start, top[i].end);
       const mdatCopy = bytes.slice(top[i + 1].start, top[i + 1].end);
+      const moofHdrLen = top[i].dataStart - top[i].start;
       const moofDv = new DataView(moofCopy.buffer, moofCopy.byteOffset, moofCopy.byteLength);
-      const moofKids = parseIsoBoxes(moofCopy, 8, moofCopy.length);
+      const moofKids = parseIsoBoxes(moofCopy, moofHdrLen, moofCopy.length);
       let decodeTimeSec = fragments.length;
 
       for (const kid of moofKids) {
         if (kid.type === 'traf') {
           const trafKids = parseIsoBoxes(moofCopy, kid.dataStart, kid.dataEnd);
           for (const tk of trafKids) {
+            const tkPayLen = tk.dataEnd - tk.dataStart;
             if (tk.type === 'tfhd') {
-              moofDv.setUint32(tk.dataStart + 4, trackId, false);
-            } else if (tk.type === 'tfdt') {
+              if (tkPayLen >= 8) {
+                moofDv.setUint32(tk.dataStart + 4, trackId, false);
+              }
+            } else if (tk.type === 'tfdt' && tkPayLen >= 1) {
               const ver = moofCopy[tk.dataStart];
-              let baseTime = 0;
-              if (ver === 1) {
+              let baseTime = null;
+              if (ver === 1 && tkPayLen >= 12) {
                 const hi = moofDv.getUint32(tk.dataStart + 4, false);
                 const lo = moofDv.getUint32(tk.dataStart + 8, false);
                 baseTime = hi * 4294967296 + lo;
-              } else {
+              } else if (ver !== 1 && tkPayLen >= 8) {
                 baseTime = moofDv.getUint32(tk.dataStart + 4, false);
               }
-              decodeTimeSec = timescale > 0 ? baseTime / timescale : baseTime;
+              if (baseTime !== null) {
+                decodeTimeSec = timescale > 0 ? baseTime / timescale : baseTime;
+              }
             }
           }
         }
       }
-      fragments.push({ trackId, decodeTimeSec, moof: moofCopy, mdat: mdatCopy });
+      fragments.push({
+        trackId,
+        decodeTimeSec,
+        moof: moofCopy,
+        moofHdrLen,
+        mdat: mdatCopy,
+      });
       i++;
     }
   }
@@ -1158,6 +1239,14 @@ function muxFmp4VideoAudio(videoMp4Input, audioMp4Input) {
       return { ok: false, error: 'MISSING_TRAK_OR_MVHD' };
     }
 
+    const mvhdPayLen = vMvhd.dataEnd - vMvhd.dataStart;
+    const mvhdHdrLen = vMvhd.dataStart - vMvhd.start;
+    const mvhdVer = mvhdPayLen >= 1 ? vBytes[vMvhd.dataStart] : 0;
+    const minMvhdPay = mvhdVer === 1 ? 112 : 100;
+    if (mvhdPayLen < minMvhdPay) {
+      return { ok: false, error: 'TRUNCATED_MVHD_BOX' };
+    }
+
     const vTimescale = getTrakTimescale(vBytes, vTrak);
     const aTimescale = getTrakTimescale(aBytes, aTrak);
 
@@ -1169,7 +1258,7 @@ function muxFmp4VideoAudio(videoMp4Input, audioMp4Input) {
 
     const mvhdCopy = vBytes.slice(vMvhd.start, vMvhd.end);
     const mvhdDv = new DataView(mvhdCopy.buffer, mvhdCopy.byteOffset, mvhdCopy.byteLength);
-    mvhdDv.setUint32(mvhdCopy.length - 4, 3, false);
+    mvhdDv.setUint32(mvhdHdrLen + minMvhdPay - 4, 3, false);
 
     const vTrakCopy = cloneAndSetTrakId(vBytes, vTrak, 1);
     const aTrakCopy = cloneAndSetTrakId(aBytes, aTrak, 2);
@@ -1211,9 +1300,9 @@ function muxFmp4VideoAudio(videoMp4Input, audioMp4Input) {
     const outParts = [ftypBox, mergedMoov];
     let seq = 1;
     for (const f of allFrags) {
-      const moofKids = parseIsoBoxes(f.moof, 8, f.moof.length);
+      const moofKids = parseIsoBoxes(f.moof, f.moofHdrLen, f.moof.length);
       const mfhd = moofKids.find(b => b.type === 'mfhd');
-      if (mfhd) {
+      if (mfhd && mfhd.dataEnd - mfhd.dataStart >= 8) {
         new DataView(f.moof.buffer, f.moof.byteOffset, f.moof.byteLength).setUint32(
           mfhd.dataStart + 4,
           seq,

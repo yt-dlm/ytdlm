@@ -2,11 +2,12 @@
 
 const UMP_AUDIO_ITAGS = new Set([774, 251, 250, 249, 141, 140, 139, 171]);
 
-function pbReadVarint(u8, pos) {
+function pbReadVarint(u8, pos, end = u8.length) {
   let result = 0n;
   let shift = 0n;
   let i = pos;
-  while (i < u8.length) {
+  const limit = Math.min(u8.length, end);
+  while (i < limit) {
     const b = u8[i++];
     result |= BigInt(b & 0x7f) << shift;
     if ((b & 0x80) === 0) return { value: result, next: i };
@@ -57,9 +58,10 @@ function pbDecodeBase64ToU8(b64) {
 
 function pbParseMessage(u8, start = 0, end = u8.length) {
   const fields = new Map();
+  const limit = Math.min(u8.length, end);
   let pos = start;
-  while (pos < end) {
-    const tag = pbReadVarint(u8, pos);
+  while (pos < limit) {
+    const tag = pbReadVarint(u8, pos, limit);
     if (!tag) return null;
     pos = tag.next;
     const fieldNum = Number(tag.value >> 3n);
@@ -68,23 +70,23 @@ function pbParseMessage(u8, start = 0, end = u8.length) {
 
     let entry;
     if (wireType === 0) {
-      const v = pbReadVarint(u8, pos);
+      const v = pbReadVarint(u8, pos, limit);
       if (!v) return null;
       entry = { wireType, value: v.value, next: v.next };
       pos = v.next;
     } else if (wireType === 1) {
-      if (pos + 8 > end) return null;
+      if (pos + 8 > limit) return null;
       entry = { wireType, valueOff: pos, valueLen: 8, next: pos + 8 };
       pos += 8;
     } else if (wireType === 2) {
-      const len = pbReadVarint(u8, pos);
-      if (!len) return null;
+      const len = pbReadVarint(u8, pos, limit);
+      if (!len || len.value > BigInt(limit)) return null;
       const l = Number(len.value);
-      if (l < 0 || len.next + l > end) return null;
+      if (l < 0 || len.next + l > limit) return null;
       entry = { wireType, valueOff: len.next, valueLen: l, next: len.next + l };
       pos = len.next + l;
     } else if (wireType === 5) {
-      if (pos + 4 > end) return null;
+      if (pos + 4 > limit) return null;
       entry = { wireType, valueOff: pos, valueLen: 4, next: pos + 4 };
       pos += 4;
     } else {
@@ -97,23 +99,24 @@ function pbParseMessage(u8, start = 0, end = u8.length) {
   return fields;
 }
 
-function umpReadVarint(u8, pos) {
-  if (pos >= u8.length) return null;
+function umpReadVarint(u8, pos, end = u8.length) {
+  const limit = Math.min(u8.length, end);
+  if (pos >= limit) return null;
   const b0 = u8[pos];
   if ((b0 & 0x80) === 0) return [b0, pos + 1];
   if ((b0 & 0xc0) === 0x80) {
-    if (pos + 1 >= u8.length) return null;
+    if (pos + 1 >= limit) return null;
     return [(b0 & 0x3f) | (u8[pos + 1] << 6), pos + 2];
   }
   if ((b0 & 0xe0) === 0xc0) {
-    if (pos + 2 >= u8.length) return null;
+    if (pos + 2 >= limit) return null;
     return [(b0 & 0x1f) | (u8[pos + 1] << 5) | (u8[pos + 2] << 13), pos + 3];
   }
   if ((b0 & 0xf0) === 0xe0) {
-    if (pos + 3 >= u8.length) return null;
+    if (pos + 3 >= limit) return null;
     return [((b0 & 0x0f) | (u8[pos + 1] << 4) | (u8[pos + 2] << 12) | (u8[pos + 3] << 20)) >>> 0, pos + 4];
   }
-  if (pos + 4 >= u8.length) return null;
+  if (pos + 4 >= limit) return null;
   return [(u8[pos + 1] | (u8[pos + 2] << 8) | (u8[pos + 3] << 16) | (u8[pos + 4] << 24)) >>> 0, pos + 5];
 }
 
@@ -181,8 +184,12 @@ function buildTrackAbrRequestBytes(session, playerTimeMs) {
   if (session.hasInit) {
     parts.push(wrapBytes(2, session.fmtMsg));
   }
-  if (session.maxContigSeq > 0 && session.coveredEndMs > 0) {
-    const endMs = Math.max(1, Math.floor(session.coveredEndMs));
+  const bufEndMs =
+    session.contigEndMs !== undefined
+      ? session.contigEndMs
+      : session.coveredEndMs;
+  if (session.maxContigSeq > 0 && bufEndMs > 0) {
+    const endMs = Math.max(1, Math.floor(bufEndMs));
     const timeRange = pbConcatChunks([
       wrapVarint(1, 0),
       wrapVarint(2, endMs),
@@ -219,7 +226,7 @@ function isAllowedSabrRedirectUrl(candidate) {
     if (u.port && u.port !== '443') return false;
     if (u.pathname !== '/videoplayback' || !u.search) return false;
     const host = u.hostname.toLowerCase();
-    if (!host || host.startsWith('.')) return false;
+    if (!host || host.startsWith('.') || host.endsWith('.')) return false;
     return host.endsWith('.googlevideo.com') || host.endsWith('.youtube.com');
   } catch (e) {
     return false;
@@ -273,7 +280,7 @@ function demuxUmp(u8, targetItag = 251, exactItag = false) {
       }
     } else if (pType === 21) {
       // Media payload
-      const hidV = umpReadVarint(u8, dOff);
+      const hidV = umpReadVarint(u8, dOff, dOff + pSize);
       if (hidV) {
         const hdr = headersById.get(hidV[0]);
         const matchesItag = hdr && (exactItag || targetItag === 774
@@ -390,7 +397,7 @@ function demuxUmpTrack(u8, targetItag, targetXtags = null) {
         headersById.set(hid, { hid, itag, xtags, isInit, seq, startMs, durMs, chunks: [] });
       }
     } else if (pType === 21) {
-      const hidV = umpReadVarint(u8, dOff);
+      const hidV = umpReadVarint(u8, dOff, dOff + pSize);
       if (hidV && hidV[1] < dOff + pSize) {
         const hdr = headersById.get(hidV[0]);
         if (matches(hdr)) hdr.chunks.push(u8.subarray(hidV[1], dOff + pSize));

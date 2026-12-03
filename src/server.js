@@ -11,7 +11,18 @@ const { version } = require('../package.json');
 const MAX_URL_LEN = 4096;
 const MAX_PARAM_LEN = 2048;
 const MAX_TRACK_LIST = 50;
+const DEFAULT_MAX_STREAMS = 64;
 const JSON_CT = 'application/json; charset=utf-8';
+const CSP_VAL = "default-src 'none'; frame-ancestors 'none'";
+
+function safeHeaderVal(v) {
+  return String(v ?? '').replace(/[^\x20-\x7e]/g, '').trim();
+}
+
+function formatUrlHost(host) {
+  const h = String(host || '127.0.0.1');
+  return h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+}
 
 function timingSafeMatch(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -21,6 +32,7 @@ function timingSafeMatch(a, b) {
 }
 
 function sendJson(req, res, statusCode, payload) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   res.writeHead(statusCode, { 'Content-Type': JSON_CT });
   if (req.method === 'HEAD') {
     res.end();
@@ -42,19 +54,53 @@ function sendJson(req, res, statusCode, payload) {
  *   GET /subtitles?v=<id_or_url>&lang=en&format=srt|vtt|json3&auto=0|1
  *   GET /health
  */
-function startServer(options = {}) {
-  const port = options.port !== undefined ? Number(options.port) : Number(process.env.YTDLM_PORT || 8787);
+async function startServer(options = {}) {
+  const port = options.port !== undefined
+    ? Number(options.port)
+    : Number(process.env.YTDLM_PORT || 8787);
   const host = options.host || process.env.YTDLM_HOST || '127.0.0.1';
+  const urlHost = formatUrlHost(host);
   const apiKey = options.apiKey || process.env.YTDLM_API_KEY || null;
-  const corsOrigin = options.corsOrigin || process.env.YTDLM_CORS_ORIGIN || null;
+
+  const rawCors = options.corsOrigin !== undefined
+    ? options.corsOrigin
+    : process.env.YTDLM_CORS_ORIGIN;
+  let corsOrigin = null;
+  if (rawCors !== undefined && rawCors !== null && rawCors !== '') {
+    const corsStr = String(rawCors);
+    if (/[\r\n\x00-\x1f\x7f]|[^\x20-\x7e]/.test(corsStr)) {
+      throw new Error('Invalid corsOrigin');
+    }
+    corsOrigin = corsStr.trim() || null;
+  }
+
+  const rawMax = options.maxConcurrentStreams !== undefined
+    ? Number(options.maxConcurrentStreams)
+    : DEFAULT_MAX_STREAMS;
+  const maxConcurrentStreams =
+    Number.isFinite(rawMax) && rawMax > 0
+      ? Math.floor(rawMax)
+      : DEFAULT_MAX_STREAMS;
+
+  let activeStreams = 0;
   let boundPort = port;
 
-  const server = http.createServer(async (req, res) => {
+  async function handleRequest(req, res) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Content-Security-Policy', CSP_VAL);
+    res.setHeader('Cache-Control', 'no-store');
     if (corsOrigin) {
-      res.setHeader('Access-Control-Allow-Origin', String(corsOrigin));
+      res.setHeader('Access-Control-Allow-Origin', corsOrigin);
       res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-API-Key'
+      );
+      if (corsOrigin !== '*') {
+        res.setHeader('Vary', 'Origin');
+      }
     }
 
     if (req.method === 'OPTIONS') {
@@ -85,7 +131,8 @@ function startServer(options = {}) {
 
     let parsedUrl;
     try {
-      parsedUrl = new URL(rawReqUrl, `http://${req.headers.host || `${host}:${boundPort}`}`);
+      const baseHost = req.headers.host || `${urlHost}:${boundPort}`;
+      parsedUrl = new URL(rawReqUrl, `http://${baseHost}`);
     } catch (e) {
       sendJson(req, res, 400, { error: 'Invalid URL' });
       return;
@@ -122,7 +169,7 @@ function startServer(options = {}) {
         const results = await searchVideos(q, limit);
         sendJson(req, res, 200, { query: q, results });
       } catch (err) {
-        sendJson(req, res, 500, { error: err.message || String(err) });
+        sendJson(req, res, 500, { error: 'Internal Server Error' });
       }
       return;
     }
@@ -139,7 +186,7 @@ function startServer(options = {}) {
         const data = await listFormats(v, { guest });
         sendJson(req, res, 200, data);
       } catch (err) {
-        sendJson(req, res, 500, { error: err.message || String(err) });
+        sendJson(req, res, 500, { error: 'Internal Server Error' });
       }
       return;
     }
@@ -160,7 +207,7 @@ function startServer(options = {}) {
         const data = await getPlaylist(list, limit);
         sendJson(req, res, 200, data);
       } catch (err) {
-        sendJson(req, res, 500, { error: err.message || String(err) });
+        sendJson(req, res, 500, { error: 'Internal Server Error' });
       }
       return;
     }
@@ -204,8 +251,8 @@ function startServer(options = {}) {
               : 'text/plain; charset=utf-8';
         res.writeHead(200, {
           'Content-Type': ct,
-          'X-Subtitle-Lang': String(sub.languageCode || ''),
-          'X-Subtitle-Format': format,
+          'X-Subtitle-Lang': safeHeaderVal(sub.languageCode),
+          'X-Subtitle-Format': safeHeaderVal(format),
         });
         if (req.method === 'HEAD') {
           res.end();
@@ -213,7 +260,7 @@ function startServer(options = {}) {
           res.end(sub.content);
         }
       } catch (err) {
-        sendJson(req, res, 500, { error: err.message || String(err) });
+        sendJson(req, res, 500, { error: 'Internal Server Error' });
       }
       return;
     }
@@ -239,7 +286,8 @@ function startServer(options = {}) {
         const qs = new URLSearchParams({ v: ctx.videoId, itag: String(ctx.itag) });
         if (speed !== 1.0) qs.set('speed', String(speed));
         if (!preservePitch) qs.set('preservePitch', '0');
-        const streamUrl = `http://${host}:${boundPort}/stream?${qs.toString()}`;
+        const streamUrl =
+          `http://${urlHost}:${boundPort}/stream?${qs.toString()}`;
         sendJson(req, res, 200, {
           videoId: ctx.videoId,
           url: `https://www.youtube.com/watch?v=${ctx.videoId}`,
@@ -262,7 +310,7 @@ function startServer(options = {}) {
           streamUrl,
         });
       } catch (err) {
-        sendJson(req, res, 500, { error: err.message || String(err) });
+        sendJson(req, res, 500, { error: 'Internal Server Error' });
       }
       return;
     }
@@ -296,6 +344,19 @@ function startServer(options = {}) {
         return;
       }
 
+      if (activeStreams >= maxConcurrentStreams) {
+        sendJson(req, res, 503, { error: 'Too many active streams' });
+        return;
+      }
+
+      activeStreams++;
+      let streamReleased = false;
+      const releaseStream = () => {
+        if (streamReleased) return;
+        streamReleased = true;
+        activeStreams = Math.max(0, activeStreams - 1);
+      };
+
       const streamOpts = {
         itag,
         guest,
@@ -304,59 +365,143 @@ function startServer(options = {}) {
         speed,
         preservePitch,
       };
-      const audioStream = trackList && trackList.length > 1
-        ? createContinuousAudioStream(trackList, streamOpts)
-        : createSabrAudioStream(v, streamOpts);
+      let audioStream;
+      try {
+        audioStream = trackList && trackList.length > 1
+          ? createContinuousAudioStream(trackList, streamOpts)
+          : createSabrAudioStream(v, streamOpts);
+      } catch (err) {
+        releaseStream();
+        throw err;
+      }
+      if (typeof audioStream.getInfo === 'function') {
+        audioStream.getInfo().catch(() => {});
+      }
 
       let headersSent = false;
+      let clientClosed = false;
 
       const onInfo = ctx => {
-        if (headersSent || res.writableEnded) return;
+        if (
+          clientClosed ||
+          headersSent ||
+          res.headersSent ||
+          res.writableEnded ||
+          res.destroyed
+        ) {
+          return;
+        }
         headersSent = true;
-        res.writeHead(200, {
-          'Content-Type': 'audio/webm; codecs="opus"',
-          'Transfer-Encoding': 'chunked',
-          'Cache-Control': 'no-store',
-          'X-Video-Id': ctx.videoId,
-          'X-Audio-Itag': String(ctx.itag),
-          'X-Audio-Mode': ctx.mode,
-          'X-Duration-Ms': String(ctx.durationMs || 0),
-          'X-Effective-Duration-Ms': String(Math.round((ctx.durationMs || 0) / speed)),
-          'X-Audio-Bitrate': String(ctx.bitrate || 0),
-          'X-Audio-Speed': String(speed),
-          'X-Audio-Preserve-Pitch': String(preservePitch),
-          'X-Audio-Atempo-Filter': atempoFilter,
-        });
-        if (req.method === 'HEAD') {
+        try {
+          const durMs = Number(ctx.durationMs) || 0;
+          const effMs = Math.round(durMs / speed);
+          res.writeHead(200, {
+            'Content-Type': 'audio/webm; codecs="opus"',
+            'X-Video-Id': safeHeaderVal(ctx.videoId),
+            'X-Audio-Itag': safeHeaderVal(ctx.itag),
+            'X-Audio-Mode': safeHeaderVal(ctx.mode),
+            'X-Duration-Ms': String(durMs),
+            'X-Effective-Duration-Ms': String(effMs),
+            'X-Audio-Bitrate': String(Number(ctx.bitrate) || 0),
+            'X-Audio-Speed': String(speed),
+            'X-Audio-Preserve-Pitch': String(preservePitch),
+            'X-Audio-Atempo-Filter': safeHeaderVal(atempoFilter),
+          });
+          if (req.method === 'HEAD') {
+            audioStream.destroy();
+            res.end();
+            releaseStream();
+          }
+        } catch (err) {
           audioStream.destroy();
-          res.end();
+          releaseStream();
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            sendJson(req, res, 500, { error: 'Internal Server Error' });
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.end();
+          }
+        }
+      };
+
+      const onEarlyEnd = () => {
+        releaseStream();
+        if (
+          !clientClosed &&
+          !headersSent &&
+          !res.headersSent &&
+          !res.writableEnded &&
+          !res.destroyed
+        ) {
+          headersSent = true;
+          sendJson(req, res, 502, { error: 'Stream unavailable' });
+        }
+      };
+
+      const onStreamClose = () => {
+        releaseStream();
+        if (clientClosed || res.writableEnded || res.destroyed) return;
+        if (!headersSent && !res.headersSent) {
+          headersSent = true;
+          sendJson(req, res, 502, { error: 'Stream unavailable' });
+        } else if (!audioStream.readableEnded) {
+          res.destroy();
         }
       };
 
       audioStream.once('info', onInfo);
       audioStream.once('trackStart', onInfo);
+      audioStream.once('end', onEarlyEnd);
+      audioStream.once('close', onStreamClose);
 
-      audioStream.on('error', err => {
-        if (!headersSent && !res.writableEnded) {
+      audioStream.on('error', () => {
+        releaseStream();
+        if (
+          !clientClosed &&
+          !headersSent &&
+          !res.headersSent &&
+          !res.writableEnded &&
+          !res.destroyed
+        ) {
           headersSent = true;
-          sendJson(req, res, 500, { error: err.message || String(err) });
-        } else if (!res.writableEnded) {
-          res.destroy(err);
+          sendJson(req, res, 500, { error: 'Internal Server Error' });
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
         }
       });
 
-      req.on('close', () => {
+      res.once('finish', releaseStream);
+      res.once('close', () => {
+        clientClosed = true;
         audioStream.destroy();
+        releaseStream();
       });
 
-      if (req.method !== 'HEAD') {
+      if (req.method === 'HEAD') {
+        audioStream.resume();
+      } else {
         audioStream.pipe(res);
       }
       return;
     }
 
     sendJson(req, res, 404, { error: 'Not Found' });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      await handleRequest(req, res);
+    } catch (err) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        sendJson(req, res, 500, { error: 'Internal Server Error' });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    }
   });
+
+  server.headersTimeout = 15000;
+  server.keepAliveTimeout = 15000;
+  server.requestTimeout = 0;
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -367,7 +512,7 @@ function startServer(options = {}) {
         server,
         host,
         port: boundPort,
-        url: `http://${host}:${boundPort}`,
+        url: `http://${urlHost}:${boundPort}`,
         close: () => new Promise(res => server.close(res)),
       });
     });

@@ -24,10 +24,21 @@ const {
   remuxWebmOpusToOggOpus,
 } = require('./muxer');
 const { downloadSabrAudio } = require('./sabr-stream');
+const {
+  fetchValidated,
+  readResponseBytes,
+  readResponseText,
+  isAllowedThumbnailHost,
+} = require('./http-safe');
 
 const TRACK_FETCH_TIMEOUT_MS = 20000;
 const MAX_SABR_REDIRECTS = 10;
 const DIRECT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_SUB_THUMB_BYTES = 10 * 1024 * 1024;
+const MAX_MEDIA_CHUNK_BYTES = 64 * 1024 * 1024;
+const MAX_TRACK_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+const WIN_RESERVED_RE =
+  /^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)/i;
 const AUDIO_ONLY_ITAGS = new Set([
   139, 140, 141, 171, 249, 250, 251, 256, 258, 328, 380, 773, 774,
 ]);
@@ -36,7 +47,6 @@ const ALLOWED_MEDIA_SUFFIXES = [
   '.youtube.com',
   '.ytimg.com',
   '.ggpht.com',
-  '.googleusercontent.com',
 ];
 
 function isAllowedYouTubeMediaUrl(candidate) {
@@ -48,7 +58,8 @@ function isAllowedYouTubeMediaUrl(candidate) {
     if (u.username || u.password) return false;
     if (u.port && u.port !== '443') return false;
     const host = u.hostname.toLowerCase();
-    if (!host || host.startsWith('.')) return false;
+    if (!host || host.startsWith('.') || host.endsWith('.')) return false;
+    if (isAllowedThumbnailHost(host)) return true;
     return ALLOWED_MEDIA_SUFFIXES.some(
       sfx => host.endsWith(sfx) || host === sfx.slice(1)
     );
@@ -69,7 +80,9 @@ function isDirectUrl(url) {
 function decodeXtagsText(xtags) {
   const raw = String(xtags || '');
   if (!raw) return '';
-  if (raw.includes('=') || raw.includes(':')) return raw.toLowerCase();
+  if (raw.includes(':') || /[^=]=[^=]/.test(raw)) {
+    return raw.toLowerCase();
+  }
   try {
     const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
     return Buffer.from(b64, 'base64').toString('utf8').toLowerCase();
@@ -516,19 +529,24 @@ async function downloadDirectTrackBytes(rawUrl, contentLength = 0, onProgress = 
   const clen =
     Number(contentLength) ||
     Number((rawUrl.match(/[?&]clen=(\d+)/) || [])[1] || 0);
+  if (clen > MAX_TRACK_TOTAL_BYTES) {
+    throw new Error('Media exceeds size limit');
+  }
 
   const fetchRange = async (start, end) => {
     const u = new URL(rawUrl);
     if (start !== undefined && end !== undefined) {
       u.searchParams.set('range', `${start}-${end}`);
     }
-    const resp = await fetch(u.toString(), {
-      signal: AbortSignal.timeout(TRACK_FETCH_TIMEOUT_MS),
-    });
+    const resp = await fetchValidated(
+      u.toString(),
+      { signal: AbortSignal.timeout(TRACK_FETCH_TIMEOUT_MS) },
+      isAllowedYouTubeMediaUrl
+    );
     if (!resp.ok) {
       throw new Error(`Direct media HTTP ${resp.status}`);
     }
-    return new Uint8Array(await resp.arrayBuffer());
+    return await readResponseBytes(resp, MAX_MEDIA_CHUNK_BYTES);
   };
 
   if (clen > 0) {
@@ -538,8 +556,11 @@ async function downloadDirectTrackBytes(rawUrl, contentLength = 0, onProgress = 
       const end = Math.min(clen - 1, downloaded + DIRECT_CHUNK_BYTES - 1);
       const chunk = await fetchRange(downloaded, end);
       if (!chunk || chunk.length === 0) break;
-      parts.push(chunk);
       downloaded += chunk.length;
+      if (downloaded > MAX_TRACK_TOTAL_BYTES) {
+        throw new Error('Media exceeds size limit');
+      }
+      parts.push(chunk);
       if (typeof onProgress === 'function') {
         onProgress(Math.min(100, Math.round((downloaded / clen) * 100)));
       }
@@ -556,6 +577,9 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
   if (!media?.sabrUrl || !media?.ustreamerConfig) {
     throw new Error('Missing SABR context for track download');
   }
+  if (!isAllowedSabrRedirectUrl(media.sabrUrl)) {
+    throw new Error('Blocked SABR URL');
+  }
   const ustreamerBytes = pbDecodeBase64ToU8(media.ustreamerConfig);
   if (!ustreamerBytes || ustreamerBytes.length < 16) {
     throw new Error('Invalid ustreamerConfig bytes');
@@ -565,6 +589,9 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
   const fmtMsg = buildFormatIdMsg(targetItag, format.lastModified, format.xtags);
   const clientInfoMsg = buildClientInfoMsg(media.clientVersion);
   let activeUrl = await decipherSabrUrl(media.sabrUrl);
+  if (!isAllowedSabrRedirectUrl(activeUrl)) {
+    throw new Error('Blocked SABR URL');
+  }
   const durationMs =
     Number(format.approxDurationMs || 0) || Number(media.durationMs || 0);
 
@@ -578,6 +605,9 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
     hasInit: false,
     rn: 0,
     maxContigSeq: 0,
+    maxSeq: 0,
+    contigEndMs: 0,
+    maxSeenEndMs: 0,
     coveredEndMs: 0,
     redirectCount: 0,
   };
@@ -586,6 +616,8 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
   const segBySeq = new Map();
   let emptyCount = 0;
   let errorCount = 0;
+  let probeOffsetMs = 0;
+  let totalTrackBytes = 0;
 
   const updateContiguous = () => {
     let s = 1;
@@ -596,31 +628,39 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
       s++;
     }
     session.maxContigSeq = s - 1;
-    if (endMs > session.coveredEndMs) session.coveredEndMs = endMs;
+    session.contigEndMs = endMs;
+    session.coveredEndMs = endMs;
   };
+  const hasSeqGap = () => session.maxSeq > session.maxContigSeq;
 
   for (let loop = 0; loop < 800; loop++) {
     if (
       durationMs > 0 &&
-      session.coveredEndMs >= durationMs - 250 &&
+      session.contigEndMs >= durationMs - 250 &&
+      !hasSeqGap() &&
       session.hasInit &&
       segBySeq.size > 0
     ) {
       break;
     }
 
-    const reqBytes = buildTrackAbrRequestBytes(session, session.coveredEndMs);
+    const reqTimeMs = session.contigEndMs + probeOffsetMs;
+    const reqBytes = buildTrackAbrRequestBytes(session, reqTimeMs);
     const u = new URL(activeUrl);
     u.searchParams.set('alr', 'yes');
     u.searchParams.set('rn', String(++session.rn));
 
     let buf;
     try {
-      const resp = await fetch(u.toString(), {
-        method: 'POST',
-        body: reqBytes,
-        signal: AbortSignal.timeout(TRACK_FETCH_TIMEOUT_MS),
-      });
+      const resp = await fetchValidated(
+        u.toString(),
+        {
+          method: 'POST',
+          body: reqBytes,
+          signal: AbortSignal.timeout(TRACK_FETCH_TIMEOUT_MS),
+        },
+        isAllowedSabrRedirectUrl
+      );
       if (!resp.ok) {
         errorCount++;
         if (errorCount >= 5) {
@@ -629,7 +669,7 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
         await new Promise(r => setTimeout(r, 250));
         continue;
       }
-      buf = new Uint8Array(await resp.arrayBuffer());
+      buf = await readResponseBytes(resp, MAX_MEDIA_CHUNK_BYTES);
     } catch (err) {
       if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         errorCount++;
@@ -664,19 +704,26 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
         if (errorCount >= 5) {
           throw new Error(`SABR ${trackType} server error`);
         }
+        await new Promise(r => setTimeout(r, 200));
         continue;
       }
       emptyCount++;
-      const nearEnd = durationMs > 0 && session.coveredEndMs >= durationMs - 2000;
-      if (session.hasInit && segBySeq.size > 0 && (emptyCount >= 2 || nearEnd)) {
+      const nearEnd =
+        durationMs > 0 &&
+        session.contigEndMs >= durationMs - 2000 &&
+        !hasSeqGap();
+      if (
+        session.hasInit &&
+        segBySeq.size > 0 &&
+        ((emptyCount >= 2 && !hasSeqGap()) || emptyCount >= 3 || nearEnd)
+      ) {
         break;
       }
       if (emptyCount >= 4) break;
-      session.coveredEndMs += 2000;
+      probeOffsetMs += 2000;
       continue;
     }
 
-    emptyCount = 0;
     errorCount = 0;
     session.redirectCount = 0;
     let newSegs = 0;
@@ -686,21 +733,32 @@ async function downloadSabrTrackBytes(media, format, trackType = 'video', onProg
         session.hasInit = true;
       } else {
         const k = seg.seq > 0 ? seg.seq : segBySeq.size + 1;
+        if (k > session.maxSeq) session.maxSeq = k;
         if (!segBySeq.has(k)) {
+          totalTrackBytes += seg.data.length;
+          if (totalTrackBytes > MAX_TRACK_TOTAL_BYTES) {
+            throw new Error('Media exceeds size limit');
+          }
           segBySeq.set(k, seg);
           newSegs++;
         }
         const segEnd = (seg.startMs || 0) + (seg.durMs || 0);
-        if (segEnd > session.coveredEndMs) session.coveredEndMs = segEnd;
+        if (segEnd > session.maxSeenEndMs) session.maxSeenEndMs = segEnd;
       }
     }
     updateContiguous();
 
     if (typeof onProgress === 'function' && durationMs > 0) {
-      onProgress(Math.min(100, Math.round((session.coveredEndMs / durationMs) * 100)));
+      onProgress(
+        Math.min(100, Math.round((session.contigEndMs / durationMs) * 100))
+      );
     }
-    if (newSegs === 0 && session.hasInit && segBySeq.size > 0) {
+    if (newSegs > 0) {
+      emptyCount = 0;
+      probeOffsetMs = 0;
+    } else if (session.hasInit && segBySeq.size > 0) {
       emptyCount++;
+      probeOffsetMs += 2000;
       if (emptyCount >= 3) break;
     }
   }
@@ -731,13 +789,33 @@ async function downloadTrackBytes(media, format, trackType, onProgress) {
   return downloadSabrTrackBytes(media, format, trackType, onProgress);
 }
 
+function trimDotsSpaces(str) {
+  let s = 0;
+  let e = str.length;
+  while (s < e && (str[s] === '.' || /\s/.test(str[s]))) s++;
+  while (e > s && (str[e - 1] === '.' || /\s/.test(str[e - 1]))) e--;
+  return str.slice(s, e);
+}
+
+function trimTrailingDotsSpaces(str) {
+  let e = str.length;
+  while (e > 0 && (str[e - 1] === '.' || /\s/.test(str[e - 1]))) e--;
+  return str.slice(0, e);
+}
+
 function sanitizeTemplateValue(val) {
-  return String(val ?? '')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
-    .replace(/\.\.+/g, '.')
+  let out = String(val ?? '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/\.{2,}/g, '_')
     .replace(/\s+/g, ' ')
-    .trim()
     .slice(0, 120);
+  out = trimDotsSpaces(out);
+  if (WIN_RESERVED_RE.test(out)) {
+    out = `_${out}`;
+  }
+  return out;
 }
 
 /**
@@ -747,12 +825,14 @@ function sanitizeTemplateValue(val) {
  * Sanitizes every interpolated field to prevent path traversal.
  */
 function renderOutputTemplate(template, meta = {}) {
+  const rawExt = String(meta.ext || 'webm').trim().replace(/^\./, '');
+  const safeExt = /^[a-z0-9]{1,10}$/i.test(rawExt) ? rawExt : 'webm';
   const vars = {
     title: meta.title || 'YouTube Video',
     author: meta.author || 'Unknown',
     uploader: meta.author || 'Unknown',
     id: meta.videoId || 'video',
-    ext: String(meta.ext || 'webm').replace(/^\./, ''),
+    ext: safeExt,
     resolution: meta.resolution || '',
     height: meta.height ? String(meta.height) : '',
     fps: meta.fps ? String(meta.fps) : '',
@@ -763,10 +843,25 @@ function renderOutputTemplate(template, meta = {}) {
     playlist_index: meta.playlistIndex ? String(meta.playlistIndex) : '',
     playlist_title: meta.playlistTitle || '',
   };
-  return String(template).replace(/%\(([a-z0-9_]+)\)s/gi, (_, key) => {
-    const k = key.toLowerCase();
-    return sanitizeTemplateValue(vars[k] !== undefined ? vars[k] : '');
-  });
+  const parts = String(template).split(/([/\\])/);
+  return parts
+    .map(part => {
+      if (part === '/' || part === '\\' || !part) return part;
+      if (!/%\([a-z0-9_]+\)s/i.test(part)) return part;
+      let seg = part.replace(/%\(([a-z0-9_]+)\)s/gi, (_, key) => {
+        const k = key.toLowerCase();
+        return sanitizeTemplateValue(vars[k] !== undefined ? vars[k] : '');
+      });
+      seg = trimTrailingDotsSpaces(seg);
+      if (!seg || seg === '.' || seg === '..') {
+        seg = '_';
+      }
+      if (WIN_RESERVED_RE.test(seg)) {
+        seg = `_${seg}`;
+      }
+      return seg;
+    })
+    .join('');
 }
 
 function resolveFinalOutputPath(outputPath, meta) {
@@ -851,7 +946,11 @@ async function getSubtitles(videoIdOrQuery, options = {}) {
   if (captions.length === 0) return [];
 
   const includeAuto = Boolean(options.includeAuto || options.writeAutoSubs);
-  const format = String(options.format || 'srt').toLowerCase();
+  const rawFmt = String(options.format || 'srt').trim().toLowerCase();
+  const format =
+    rawFmt === 'vtt' || rawFmt === 'json3' || rawFmt === 'srt'
+      ? rawFmt
+      : 'srt';
   const rawLangs = options.langs !== undefined ? options.langs : options.lang;
   const wantLangs = Array.isArray(rawLangs)
     ? rawLangs.map(s => String(s).trim().toLowerCase()).filter(Boolean)
@@ -875,18 +974,25 @@ async function getSubtitles(videoIdOrQuery, options = {}) {
     if (!isAllowedYouTubeMediaUrl(cap.baseUrl)) continue;
     const u = new URL(cap.baseUrl);
     u.searchParams.set('fmt', 'json3');
-    const resp = await fetch(u.toString(), {
-      signal: AbortSignal.timeout(15000),
-    });
+    const resp = await fetchValidated(
+      u.toString(),
+      { signal: AbortSignal.timeout(15000) },
+      isAllowedYouTubeMediaUrl
+    );
     if (!resp.ok) continue;
-    const rawText = await resp.text();
-    let content = rawText;
-    if (format !== 'json3') {
-      const parsed = JSON.parse(rawText);
-      content = format === 'vtt'
+    const rawText = (await readResponseText(resp, MAX_SUB_THUMB_BYTES)).trim();
+    if (!rawText) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (e) {
+      continue;
+    }
+    const content = format === 'json3'
+      ? rawText
+      : format === 'vtt'
         ? formatJson3ToVtt(parsed)
         : formatJson3ToSrt(parsed);
-    }
     out.push({
       languageCode: cap.languageCode,
       name: cap.name,
@@ -899,30 +1005,46 @@ async function getSubtitles(videoIdOrQuery, options = {}) {
 }
 
 async function downloadSubtitles(videoIdOrQuery, outputBasePath, options = {}) {
+  if (!outputBasePath || outputBasePath === '-') return [];
   const subs = await getSubtitles(videoIdOrQuery, options);
   const written = [];
+  const usedPaths = new Set();
   const baseNoExt = outputBasePath.replace(/\.[^.\\/]+$/, '');
   for (const s of subs) {
-    const safeLang = sanitizeTemplateValue(s.languageCode || 'sub');
-    const filePath = `${baseNoExt}.${safeLang}.${s.format}`;
+    const safeLang = sanitizeTemplateValue(s.languageCode || 'sub') || 'sub';
+    const safeFmt =
+      s.format === 'vtt' || s.format === 'json3' ? s.format : 'srt';
+    const autoTag = s.isAutoGenerated ? '.auto' : '';
+    const filePath = `${baseNoExt}.${safeLang}${autoTag}.${safeFmt}`;
+    if (usedPaths.has(filePath)) continue;
+    usedPaths.add(filePath);
     fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
     fs.writeFileSync(filePath, s.content, 'utf8');
-    written.push({ ...s, path: filePath });
+    written.push({ ...s, format: safeFmt, path: filePath });
   }
   return written;
 }
 
 async function downloadThumbnail(thumbnailUrl, outputBasePath) {
+  if (!outputBasePath || outputBasePath === '-') return null;
   if (!isAllowedYouTubeMediaUrl(thumbnailUrl)) return null;
-  const resp = await fetch(thumbnailUrl, {
-    signal: AbortSignal.timeout(15000),
-  });
+  const resp = await fetchValidated(
+    thumbnailUrl,
+    { signal: AbortSignal.timeout(15000) },
+    isAllowedYouTubeMediaUrl
+  );
   if (!resp.ok) return null;
   const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+  if (!ct.startsWith('image/')) return null;
   const ext = ct.includes('webp') ? 'webp' : (ct.includes('png') ? 'png' : 'jpg');
   const baseNoExt = outputBasePath.replace(/\.[^.\\/]+$/, '');
   const outPath = `${baseNoExt}.${ext}`;
-  const bytes = Buffer.from(await resp.arrayBuffer());
+  const rawBytes = await readResponseBytes(resp, MAX_SUB_THUMB_BYTES);
+  const bytes = Buffer.from(
+    rawBytes.buffer,
+    rawBytes.byteOffset,
+    rawBytes.byteLength
+  );
   fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
   fs.writeFileSync(outPath, bytes);
   return outPath;
@@ -1106,6 +1228,13 @@ async function downloadVideo(videoIdOrQuery, outputPath = null, options = {}) {
   const parsedExpr = options.format
     ? parseFormatExpression(options.format)
     : {};
+  if (parsedExpr.mode === 'audio' && !options.videoItag) {
+    const msg = [
+      'Audio-only format expression;',
+      'use downloadAudio() instead',
+    ].join(' ');
+    throw new Error(msg);
+  }
   const includeAudio =
     options.includeAudio !== undefined
       ? Boolean(options.includeAudio)
@@ -1148,6 +1277,20 @@ async function downloadVideo(videoIdOrQuery, outputPath = null, options = {}) {
 
   if (includeAudio && !chosenAudio) {
     throw new Error(`No matching ${ext} audio track for ${media.videoId}`);
+  }
+  if (includeAudio && chosenAudio) {
+    const audioMime = String(chosenAudio.mimeType || '').toLowerCase();
+    const audioIsWebm = audioMime.includes('webm');
+    const audioIsMp4 = audioMime.includes('mp4');
+    const compatible = isWebm ? audioIsWebm : audioIsMp4;
+    if (!compatible) {
+      const aExt = audioIsWebm ? 'webm' : 'mp4';
+      const msg = [
+        `Incompatible containers: video ${chosenVideo.itag}`,
+        `(${ext}) + audio ${chosenAudio.itag} (${aExt})`,
+      ].join(' ');
+      throw new Error(msg);
+    }
   }
 
   let videoPct = 0;
@@ -1338,6 +1481,20 @@ async function downloadPlaylist(playlistIdOrUrl, outputDirOrTemplate = '.', opti
   const mode = options.mode === 'audio' ? 'audio' : 'video';
   const continueOnError = options.continueOnError !== false;
 
+  const outTarget = outputDirOrTemplate;
+  const isTemplate = typeof outTarget === 'string' && outTarget.includes('%(');
+  if (outTarget && outTarget !== '-' && !isTemplate) {
+    fs.mkdirSync(outTarget, { recursive: true });
+  }
+
+  const wantSidecars = Boolean(
+    options.writeInfoJson ||
+    options.writeDescription ||
+    options.writeThumbnail ||
+    options.writeSubs ||
+    options.writeAutoSubs
+  );
+
   const results = [];
   const skipped = [];
   const errors = [];
@@ -1362,18 +1519,52 @@ async function downloadPlaylist(playlistIdOrUrl, outputDirOrTemplate = '.', opti
       };
       let res;
       if (mode === 'audio') {
-        res = await downloadSabrAudio(item.videoId, outputDirOrTemplate, itemOpts);
+        res = await downloadSabrAudio(item.videoId, null, itemOpts);
         if (options.remuxOggOpus && res.buffer) {
           const remux = remuxWebmOpusToOggOpus(new Uint8Array(res.buffer), {
             title: res.info?.title,
             author: res.info?.author,
           });
-          if (remux.ok && remux.bytes && res.outputPath && res.outputPath !== '-') {
-            fs.writeFileSync(res.outputPath, Buffer.from(remux.bytes));
+          if (remux.ok && remux.bytes) {
+            const oggBuf = Buffer.from(
+              remux.bytes.buffer,
+              remux.bytes.byteOffset,
+              remux.bytes.byteLength
+            );
+            res.buffer = oggBuf;
+            res.sizeBytes = oggBuf.length;
           }
         }
+        const aItag = res.info?.itag || 251;
+        const aExt =
+          Number(aItag) === 141 || Number(aItag) === 140 ? 'm4a' : 'opus';
+        const audioMeta = {
+          videoId: res.info?.videoId || item.videoId,
+          title: res.info?.title || item.title,
+          author: res.info?.author || item.author,
+          ext: aExt,
+          itag: aItag,
+          audioItag: aItag,
+          acodec: aExt === 'm4a' ? 'AAC' : 'Opus',
+          playlistIndex: idx,
+          playlistTitle: playlist.title,
+        };
+        const finalPath = resolveFinalOutputPath(outTarget, audioMeta);
+        res.outputPath = finalPath;
+        if (finalPath === '-') {
+          process.stdout.write(res.buffer);
+        } else if (finalPath) {
+          fs.mkdirSync(path.dirname(path.resolve(finalPath)), {
+            recursive: true,
+          });
+          fs.writeFileSync(finalPath, res.buffer);
+        }
+        if (wantSidecars && finalPath && finalPath !== '-') {
+          const mediaMeta = await resolveMediaFormats(item.videoId, itemOpts);
+          res.sidecars = await writeSidecars(finalPath, mediaMeta, itemOpts);
+        }
       } else {
-        res = await downloadVideo(item.videoId, outputDirOrTemplate, itemOpts);
+        res = await downloadVideo(item.videoId, outTarget, itemOpts);
       }
       if (options.downloadArchive) {
         appendDownloadArchive(options.downloadArchive, item.videoId);

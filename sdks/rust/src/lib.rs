@@ -16,6 +16,130 @@ use tokio::process::{Child, Command};
 
 pub const MIN_PLAYBACK_SPEED: f64 = 0.10;
 pub const MAX_PLAYBACK_SPEED: f64 = 4.00;
+const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8787";
+
+/// Validates that `url` uses `http://` or `https://` with a non-empty host and
+/// contains no userinfo (`@`), query (`?`), fragment (`#`), whitespace, or control chars.
+pub fn validate_server_url(url: &str) -> io::Result<String> {
+    if url.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must not be empty",
+        ));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must not contain whitespace or control characters",
+        ));
+    }
+    if url.contains('@') || url.contains('?') || url.contains('#') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must not contain userinfo, query, or fragment",
+        ));
+    }
+
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must use http:// or https:// scheme",
+        )
+    })?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must use http:// or https:// scheme",
+        ));
+    }
+
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must include a non-empty host",
+        ));
+    }
+
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6_host, tail) = after_bracket.split_once(']').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server_url has unclosed IPv6 host bracket",
+            )
+        })?;
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server_url has invalid characters after IPv6 host",
+            ));
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server_url must include a non-empty host",
+        ));
+    }
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server_url has invalid port",
+            ));
+        }
+    }
+
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+fn validate_cli_opt(val: &str, name: &str, allow_dash: bool) -> io::Result<()> {
+    if val.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not be empty", name),
+        ));
+    }
+    if val.chars().any(|c| c.is_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not contain control characters", name),
+        ));
+    }
+    if val.starts_with('-') && !(allow_dash && val == "-") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not start with '-'", name),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_positional(val: &str, name: &str) -> io::Result<()> {
+    if val.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not be empty", name),
+        ));
+    }
+    if val.chars().any(|c| c.is_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not contain control characters", name),
+        ));
+    }
+    Ok(())
+}
 
 /// Normalizes and clamps playback speed to a 2-decimal float in `[0.10, 4.00]`.
 pub fn normalize_speed(speed: f64) -> f64 {
@@ -96,7 +220,7 @@ impl Default for YtdlmClient {
     fn default() -> Self {
         Self {
             binary_path: "ytdlm".to_string(),
-            server_url: "http://127.0.0.1:8787".to_string(),
+            server_url: DEFAULT_SERVER_URL.to_string(),
             default_itag: 251,
             force_guest: true,
             default_speed: 1.0,
@@ -108,15 +232,25 @@ impl YtdlmClient {
     pub fn new(binary_path: impl Into<String>, default_itag: u32, force_guest: bool) -> Self {
         Self {
             binary_path: binary_path.into(),
-            server_url: "http://127.0.0.1:8787".to_string(),
+            server_url: DEFAULT_SERVER_URL.to_string(),
             default_itag,
             force_guest,
             default_speed: 1.0,
         }
     }
 
+    /// Validates and configures the HTTP gateway `server_url`, returning an error on invalid input.
+    pub fn try_with_server_url(mut self, server_url: impl Into<String>) -> io::Result<Self> {
+        let raw = server_url.into();
+        self.server_url = validate_server_url(&raw)?;
+        Ok(self)
+    }
+
+    /// Configures the HTTP gateway `server_url`. Panics if `server_url` fails `validate_server_url`.
+    /// Prefer `try_with_server_url` when handling untrusted URLs.
     pub fn with_server_url(mut self, server_url: impl Into<String>) -> Self {
-        self.server_url = server_url.into().trim_end_matches('/').to_string();
+        let raw = server_url.into();
+        self.server_url = validate_server_url(&raw).expect("invalid server_url");
         self
     }
 
@@ -133,17 +267,31 @@ impl YtdlmClient {
 
     /// Returns a live HTTP streaming URL with custom playback speed in `[0.10, 4.00]`.
     pub fn get_stream_url_with_speed(&self, url_or_query: &str, start_ms: u64, speed: f64) -> String {
+        let base = match validate_server_url(&self.server_url) {
+            Ok(valid) => valid,
+            Err(_) => {
+                // Defensively strip control/whitespace chars and query/fragment if `pub server_url` was mutated directly.
+                let stripped: String = self
+                    .server_url
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .take_while(|c| *c != '?' && *c != '#')
+                    .collect();
+                validate_server_url(&stripped).unwrap_or_else(|_| DEFAULT_SERVER_URL.to_string())
+            }
+        };
         let encoded_v = urlencoding::encode(url_or_query);
         let guest_flag = if self.force_guest { "1" } else { "0" };
         let spd = normalize_speed(speed);
         format!(
             "{}/stream?v={}&itag={}&guest={}&start={}&speed={:.2}",
-            self.server_url, encoded_v, self.default_itag, guest_flag, start_ms, spd
+            base, encoded_v, self.default_itag, guest_flag, start_ms, spd
         )
     }
 
     /// Fetches track metadata via `ytdlm info <url> -j -q`.
     pub async fn get_info(&self, url_or_query: &str) -> io::Result<TrackInfo> {
+        validate_positional(url_or_query, "url_or_query")?;
         let mut cmd = self.base_command();
         cmd.args([
             "info",
@@ -180,6 +328,7 @@ impl YtdlmClient {
 
     /// Spawns a live real-time WebM/Opus stream on `Child.stdout` with custom playback speed in `[0.10, 4.00]`.
     pub fn spawn_stream_with_speed(&self, url_or_query: &str, start_ms: u64, speed: f64) -> io::Result<Child> {
+        validate_positional(url_or_query, "url_or_query")?;
         let mut cmd = self.base_command();
         let spd = normalize_speed(speed);
         cmd.args([
@@ -204,6 +353,7 @@ impl YtdlmClient {
 
     /// Lists available video and audio formats via `ytdlm formats -j -q [--guest] -- <url>`.
     pub async fn list_formats_json(&self, url_or_query: &str) -> io::Result<serde_json::Value> {
+        validate_positional(url_or_query, "url_or_query")?;
         let mut cmd = self.base_command();
         cmd.args(["formats", "-j", "-q"]);
         if self.force_guest {
@@ -232,24 +382,17 @@ impl YtdlmClient {
         quality: &str,
         include_audio: bool,
     ) -> io::Result<()> {
-        let resolved_quality = if quality.trim().is_empty() {
-            "highest"
-        } else {
-            quality
-        };
-        let resolved_output = if output_path.trim().is_empty() {
-            "."
-        } else {
-            output_path
-        };
+        validate_positional(url_or_query, "url_or_query")?;
+        validate_cli_opt(quality, "quality", false)?;
+        validate_cli_opt(output_path, "output_path", true)?;
 
         let mut cmd = self.base_command();
         cmd.args([
             "video",
             "-Q",
-            resolved_quality,
+            quality,
             "-o",
-            resolved_output,
+            output_path,
             "-q",
         ]);
         if !include_audio {
@@ -273,12 +416,68 @@ impl YtdlmClient {
     }
 
     fn base_command(&self) -> Command {
-        if self.binary_path.ends_with(".js") {
-            let mut c = Command::new("node");
-            c.arg(&self.binary_path);
-            c
+        let mut c = if self.binary_path.ends_with(".js") {
+            let mut cmd = Command::new("node");
+            cmd.arg(&self.binary_path);
+            cmd
         } else {
             Command::new(&self.binary_path)
+        };
+        c.kill_on_drop(true);
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_server_urls() {
+        assert_eq!(
+            validate_server_url("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_server_url("https://[::1]:8443/prefix/").unwrap(),
+            "https://[::1]:8443/prefix"
+        );
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:8787?x=1",
+            "http://127.0.0.1:8787#frag",
+            "http://127.0.0.1:8787\r\nX-Test: 1",
+            "http://127.0.0.1:8787/foo bar",
+            "http://127.0.0.1:99999",
+        ] {
+            let err = validate_server_url(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn stream_url_handles_mutated_server_url() {
+        let mut client = YtdlmClient::default();
+        client.server_url = "http://127.0.0.1:9000/\r\n".to_string();
+        assert!(client.get_stream_url("dQw4w9WgXcQ", 0).starts_with("http://127.0.0.1:9000/stream?"));
+
+        client.server_url = "javascript:alert(1)".to_string();
+        assert!(client.get_stream_url("dQw4w9WgXcQ", 0).starts_with("http://127.0.0.1:8787/stream?"));
+    }
+
+    #[test]
+    fn validates_cli_options() {
+        assert!(validate_cli_opt("highest", "quality", false).is_ok());
+        assert!(validate_cli_opt("-", "output_path", true).is_ok());
+        assert!(validate_cli_opt("-", "quality", false).is_err());
+        assert!(validate_cli_opt("--guest", "quality", false).is_err());
+        assert!(validate_cli_opt("--guest", "output_path", true).is_err());
+        assert!(validate_cli_opt("", "quality", false).is_err());
+        assert!(validate_cli_opt("  ", "output_path", true).is_err());
+        assert!(validate_cli_opt("out\n.mp4", "output_path", true).is_err());
     }
 }
