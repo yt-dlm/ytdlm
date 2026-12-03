@@ -165,6 +165,50 @@ function buildAbrRequestBytes(session, playerTimeMs) {
   return pbConcatChunks(parts);
 }
 
+function buildTrackAbrRequestBytes(session, playerTimeMs) {
+  const wrapVarint = (fn, val) => new Uint8Array([...pbEncodeVarint((fn << 3) | 0), ...pbEncodeVarint(val)]);
+  const wrapBytes = (fn, u8) => pbWrapLengthDelimited(fn, u8);
+  const isVideo = session.trackType === 'video';
+  const csParts = [
+    wrapVarint(28, Math.max(0, Math.floor(playerTimeMs))),
+    wrapVarint(40, isVideo ? 2 : 1),
+  ];
+  if (isVideo && session.format?.height) {
+    csParts.push(wrapVarint(31, Number(session.format.height)));
+  }
+
+  const parts = [wrapBytes(1, pbConcatChunks(csParts))];
+  if (session.hasInit) {
+    parts.push(wrapBytes(2, session.fmtMsg));
+  }
+  if (session.maxContigSeq > 0 && session.coveredEndMs > 0) {
+    const endMs = Math.max(1, Math.floor(session.coveredEndMs));
+    const timeRange = pbConcatChunks([
+      wrapVarint(1, 0),
+      wrapVarint(2, endMs),
+      wrapVarint(3, 1000),
+    ]);
+    const bufRange = pbConcatChunks([
+      wrapBytes(1, session.fmtMsg),
+      wrapVarint(2, 0),
+      wrapVarint(3, endMs),
+      wrapVarint(4, 1),
+      wrapVarint(5, session.maxContigSeq),
+      wrapBytes(6, timeRange),
+    ]);
+    parts.push(wrapBytes(3, bufRange));
+  }
+  parts.push(wrapBytes(5, session.ustreamerBytes));
+  parts.push(wrapBytes(isVideo ? 17 : 16, session.fmtMsg));
+
+  const scParts = [wrapBytes(1, session.clientInfoMsg)];
+  if (session.playbackCookie && session.playbackCookie.length > 0) {
+    scParts.push(wrapBytes(3, session.playbackCookie));
+  }
+  parts.push(wrapBytes(19, pbConcatChunks(scParts)));
+  return pbConcatChunks(parts);
+}
+
 function isAllowedSabrRedirectUrl(candidate) {
   if (typeof candidate !== 'string') return false;
   if (candidate.length < 25 || candidate.length >= 4096) return false;
@@ -182,7 +226,7 @@ function isAllowedSabrRedirectUrl(candidate) {
   }
 }
 
-function demuxUmp(u8, targetItag = 251) {
+function demuxUmp(u8, targetItag = 251, exactItag = false) {
   const headersById = new Map();
   let nextPlaybackCookie = null;
   let redirectUrl = null;
@@ -232,8 +276,8 @@ function demuxUmp(u8, targetItag = 251) {
       const hidV = umpReadVarint(u8, dOff);
       if (hidV) {
         const hdr = headersById.get(hidV[0]);
-        const matchesItag = hdr && (targetItag === 774
-          ? hdr.itag === 774
+        const matchesItag = hdr && (exactItag || targetItag === 774
+          ? hdr.itag === targetItag
           : (hdr.itag === targetItag || UMP_AUDIO_ITAGS.has(hdr.itag)));
         if (matchesItag && hidV[1] < dOff + pSize) {
           hdr.chunks.push(u8.subarray(hidV[1], dOff + pSize));
@@ -267,8 +311,8 @@ function demuxUmp(u8, targetItag = 251) {
 
   const segments = [];
   for (const h of headersById.values()) {
-    const matchesItag = targetItag === 774
-      ? h.itag === 774
+    const matchesItag = exactItag || targetItag === 774
+      ? h.itag === targetItag
       : (h.itag === targetItag || UMP_AUDIO_ITAGS.has(h.itag));
     if (matchesItag && h.chunks.length > 0) {
       const data = pbConcatChunks(h.chunks);
@@ -286,6 +330,113 @@ function demuxUmp(u8, targetItag = 251) {
   return { segments, nextPlaybackCookie, redirectUrl, sabrError };
 }
 
+function demuxUmpTrack(u8, targetItag, targetXtags = null) {
+  const headersById = new Map();
+  let nextPlaybackCookie = null;
+  let redirectUrl = null;
+  let sabrError = false;
+  let off = 0;
+
+  const matches = hdr => {
+    if (!hdr || hdr.itag !== targetItag) return false;
+    if (targetXtags && hdr.xtags && hdr.xtags !== targetXtags) return false;
+    return true;
+  };
+
+  while (off < u8.length) {
+    const pt = umpReadVarint(u8, off);
+    if (!pt) break;
+    const ps = umpReadVarint(u8, pt[1]);
+    if (!ps) break;
+    const pType = pt[0], pSize = ps[0], dOff = ps[1];
+    if (pSize < 0 || dOff + pSize > u8.length) break;
+
+    if (pType === 20) {
+      const mh = pbParseMessage(u8, dOff, dOff + pSize);
+      if (mh) {
+        const hid = Number(mh.get(1)?.[0]?.value ?? 0);
+        let itag = Number(mh.get(3)?.[0]?.value ?? 0);
+        let xtags = '';
+        const f13 = mh.get(13)?.[0];
+        if (f13 && f13.wireType === 2) {
+          const fmt = pbParseMessage(u8, f13.valueOff, f13.valueOff + f13.valueLen);
+          if (!itag) itag = Number(fmt?.get(1)?.[0]?.value ?? 0);
+          const f3 = fmt?.get(3)?.[0];
+          if (f3 && f3.wireType === 2 && f3.valueLen > 0) {
+            xtags = new TextDecoder().decode(u8.subarray(f3.valueOff, f3.valueOff + f3.valueLen));
+          }
+        }
+        if (!xtags) {
+          const mhX = mh.get(15)?.[0];
+          if (mhX && mhX.wireType === 2 && mhX.valueLen > 0) {
+            xtags = new TextDecoder().decode(u8.subarray(mhX.valueOff, mhX.valueOff + mhX.valueLen));
+          }
+        }
+        const isInit = Number(mh.get(8)?.[0]?.value ?? 0) === 1;
+        const seq = Number(mh.get(9)?.[0]?.value ?? 0);
+        let startMs = Number(mh.get(11)?.[0]?.value ?? 0);
+        let durMs = Number(mh.get(12)?.[0]?.value ?? 0);
+        const f14 = mh.get(14)?.[0];
+        if ((!startMs || !durMs) && f14 && f14.wireType === 2) {
+          const tr = pbParseMessage(u8, f14.valueOff, f14.valueOff + f14.valueLen);
+          const trStart = Number(tr?.get(1)?.[0]?.value ?? 0);
+          const trDur = Number(tr?.get(2)?.[0]?.value ?? 0);
+          const trScale = Number(tr?.get(3)?.[0]?.value ?? 1000);
+          if (trScale > 0) {
+            if (!startMs && trStart > 0) startMs = Math.round((trStart * 1000) / trScale);
+            if (!durMs && trDur > 0) durMs = Math.round((trDur * 1000) / trScale);
+          }
+        }
+        headersById.set(hid, { hid, itag, xtags, isInit, seq, startMs, durMs, chunks: [] });
+      }
+    } else if (pType === 21) {
+      const hidV = umpReadVarint(u8, dOff);
+      if (hidV && hidV[1] < dOff + pSize) {
+        const hdr = headersById.get(hidV[0]);
+        if (matches(hdr)) hdr.chunks.push(u8.subarray(hidV[1], dOff + pSize));
+      }
+    } else if (pType === 35) {
+      const nrp = pbParseMessage(u8, dOff, dOff + pSize);
+      const f7 = nrp?.get(7)?.[0];
+      if (f7 && f7.wireType === 2) {
+        nextPlaybackCookie = u8.slice(f7.valueOff, f7.valueOff + f7.valueLen);
+      }
+    } else if (pType === 43 || pType === 42 || pType === 33) {
+      const sr = pbParseMessage(u8, dOff, dOff + pSize);
+      const f1 = sr?.get(1)?.[0];
+      let foundRedirect = false;
+      if (f1 && f1.wireType === 2 && f1.valueLen > 24 && f1.valueLen < 4096) {
+        const candidate = new TextDecoder().decode(u8.subarray(f1.valueOff, f1.valueOff + f1.valueLen));
+        if (isAllowedSabrRedirectUrl(candidate)) {
+          redirectUrl = candidate;
+          foundRedirect = true;
+        }
+      }
+      if (!foundRedirect && (pType === 42 || pType === 43)) {
+        sabrError = true;
+      }
+    }
+    off = dOff + pSize;
+  }
+
+  const segments = [];
+  for (const h of headersById.values()) {
+    if (!matches(h) || h.chunks.length === 0) continue;
+    const data = pbConcatChunks(h.chunks);
+    const isEbmlInit = data.length >= 4 && data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3;
+    const isMp4Init = data.length >= 8 && data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70;
+    segments.push({
+      itag: h.itag,
+      isInit: h.isInit || isEbmlInit || isMp4Init,
+      seq: h.seq,
+      startMs: h.startMs,
+      durMs: h.durMs,
+      data,
+    });
+  }
+  return { segments, nextPlaybackCookie, redirectUrl, sabrError };
+}
+
 module.exports = {
   UMP_AUDIO_ITAGS,
   pbReadVarint,
@@ -298,6 +449,8 @@ module.exports = {
   buildFormatIdMsg,
   buildClientInfoMsg,
   buildAbrRequestBytes,
+  buildTrackAbrRequestBytes,
   isAllowedSabrRedirectUrl,
   demuxUmp,
+  demuxUmpTrack,
 };

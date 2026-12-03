@@ -5,7 +5,12 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { createIsolatedVmContext } = require('../src/decipher');
-const { pbWrapLengthDelimited } = require('../src/protobuf');
+const {
+  pbWrapLengthDelimited,
+  pbEncodeVarint,
+  pbConcatChunks,
+  pbParseMessage,
+} = require('../src/protobuf');
 const { parseArgs } = require('../bin/ytdlm');
 const {
   streamAudio,
@@ -17,6 +22,20 @@ const {
   extractVideoId,
   normalizePlaybackSpeed,
   buildAtempoFilter,
+  downloadVideo,
+  listFormats,
+  formatFormatsTable,
+  getSubtitles,
+  getPlaylist,
+  parseChapters,
+  parseFormatExpression,
+  pickVideoFormat,
+  pickAudioFormat,
+  renderOutputTemplate,
+  parsePlaylistItems,
+  formatJson3ToSrt,
+  formatJson3ToVtt,
+  muxer,
   protobuf,
   webm,
 } = require('../src/index');
@@ -209,10 +228,293 @@ async function runOfflineUnitTests() {
     await authSrv.close();
   }
 
+  // Format expression parser (yt-dlp compatible)
+  assert.deepStrictEqual(parseFormatExpression('best'), {
+    mode: 'video',
+    quality: 'highest',
+    includeAudio: true,
+  });
+  assert.deepStrictEqual(parseFormatExpression('highest'), {
+    mode: 'video',
+    quality: 'highest',
+    includeAudio: true,
+  });
+  assert.deepStrictEqual(parseFormatExpression('4k'), {
+    mode: 'video',
+    quality: '2160p',
+    includeAudio: true,
+  });
+  assert.deepStrictEqual(parseFormatExpression('1080p'), {
+    mode: 'video',
+    quality: '1080p',
+    includeAudio: true,
+  });
+  const exprMaxH = parseFormatExpression('bestvideo[height<=1080]+bestaudio');
+  assert.strictEqual(exprMaxH.mode, 'video');
+  assert.strictEqual(exprMaxH.maxHeight, 1080);
+  assert.strictEqual(exprMaxH.includeAudio, true);
+  const exprMp4 = parseFormatExpression('bestvideo[ext=mp4]+bestaudio[ext=m4a]');
+  assert.strictEqual(exprMp4.mode, 'video');
+  assert.strictEqual(exprMp4.container, 'mp4');
+  assert.strictEqual(exprMp4.includeAudio, true);
+  const expr248 = parseFormatExpression('248+251');
+  assert.strictEqual(expr248.mode, 'video');
+  assert.strictEqual(expr248.videoItag, 248);
+  assert.strictEqual(expr248.audioItag, 251);
+  assert.strictEqual(expr248.includeAudio, true);
+  const expr315 = parseFormatExpression('315+774');
+  assert.strictEqual(expr315.mode, 'video');
+  assert.strictEqual(expr315.videoItag, 315);
+  assert.strictEqual(expr315.audioItag, 774);
+  assert.strictEqual(expr315.includeAudio, true);
+  assert.strictEqual(parseFormatExpression('bestaudio').mode, 'audio');
+  assert.deepStrictEqual(parseFormatExpression('251'), {
+    mode: 'audio',
+    audioItag: 251,
+    includeAudio: true,
+  });
+  assert.deepStrictEqual(parseFormatExpression('774'), {
+    mode: 'audio',
+    audioItag: 774,
+    includeAudio: true,
+  });
+  assert.deepStrictEqual(parseFormatExpression('worst'), {
+    mode: 'video',
+    quality: 'worst',
+    includeAudio: true,
+  });
+
+  // Video format picker (highest height+fps, Premium 356/616 priority, maxHeight, container, worst)
+  const sampleVideoFmts = [
+    { itag: 315, height: 2160, fps: 60, bitrate: 18000000, mimeType: 'video/webm; codecs="vp9"', qualityLabel: '2160p60' },
+    { itag: 313, height: 2160, fps: 30, bitrate: 12000000, mimeType: 'video/webm; codecs="vp9"', qualityLabel: '2160p' },
+    { itag: 248, height: 1080, fps: 30, bitrate: 2500000, mimeType: 'video/webm; codecs="vp9"', qualityLabel: '1080p' },
+    { itag: 137, height: 1080, fps: 30, bitrate: 2800000, mimeType: 'video/mp4; codecs="avc1.640028"', qualityLabel: '1080p' },
+    { itag: 356, height: 1080, fps: 30, bitrate: 4800000, mimeType: 'video/mp4; codecs="vp09.00.40.08"', qualityLabel: '1080p Premium' },
+    { itag: 247, height: 720, fps: 30, bitrate: 1100000, mimeType: 'video/webm; codecs="vp9"', qualityLabel: '720p' },
+    { itag: 134, height: 360, fps: 30, bitrate: 400000, mimeType: 'video/mp4; codecs="avc1.4d401e"', qualityLabel: '360p' },
+  ];
+  assert.strictEqual(pickVideoFormat(sampleVideoFmts).itag, 315);
+  assert.strictEqual(pickVideoFormat(sampleVideoFmts, { maxHeight: 1080, preferPremium: true }).itag, 356);
+  assert.strictEqual(pickVideoFormat(sampleVideoFmts, { maxHeight: 1080, preferPremium: false }).itag, 248);
+  const prem616Fmts = [
+    { itag: 248, height: 1080, fps: 30, bitrate: 2500000, mimeType: 'video/webm; codecs="vp9"', qualityLabel: '1080p' },
+    { itag: 616, height: 1080, fps: 30, bitrate: 4500000, mimeType: 'video/mp4; codecs="vp09.00.40.08"', qualityLabel: '1080p Premium' },
+  ];
+  assert.strictEqual(pickVideoFormat(prem616Fmts, { preferPremium: true }).itag, 616);
+  assert.strictEqual(pickVideoFormat(prem616Fmts, { preferPremium: false }).itag, 248);
+  assert.strictEqual(pickVideoFormat(sampleVideoFmts, { maxHeight: 1080, container: 'mp4', preferPremium: false }).itag, 137);
+  assert.strictEqual(pickVideoFormat(sampleVideoFmts, { maxHeight: 1080, container: 'webm', preferPremium: false }).itag, 248);
+  assert.strictEqual(pickVideoFormat(sampleVideoFmts, { quality: 'worst' }).itag, 134);
+
+  // Audio format picker (Premium 774 > non-DRC 251 > DRC 251; Premium 141 > non-DRC 140; Original > auto-dub; explicit lang)
+  const webmAudioFmts = [
+    { itag: 251, bitrate: 130000, mimeType: 'audio/webm; codecs="opus"', xtags: 'drc=1:acont=original', audioTrack: { id: 'en.4', displayName: 'English (Original)' } },
+    { itag: 251, bitrate: 135000, mimeType: 'audio/webm; codecs="opus"', xtags: 'acont=original', audioTrack: { id: 'en.4', displayName: 'English (Original)' } },
+    { itag: 774, bitrate: 256000, mimeType: 'audio/webm; codecs="opus"', xtags: 'acont=original', audioTrack: { id: 'en.4', displayName: 'English (Original)' } },
+    { itag: 251, bitrate: 135000, mimeType: 'audio/webm; codecs="opus"', xtags: 'acont=dubbed-auto', audioTrack: { id: 'vi.3', displayName: 'Vietnamese (auto-dubbed)', isAutoDubbed: true } },
+  ];
+  assert.strictEqual(pickAudioFormat(webmAudioFmts, { wantWebm: true, preferPremium: true }).itag, 774);
+  const nonPremWebm = pickAudioFormat(webmAudioFmts, { wantWebm: true, preferPremium: false });
+  assert.strictEqual(nonPremWebm.itag, 251);
+  assert(!nonPremWebm.xtags.includes('drc'), 'Must prefer non-DRC 251 over DRC 251');
+  assert.strictEqual(nonPremWebm.audioTrack.id, 'en.4');
+  const onlyDrc251 = [webmAudioFmts[0]];
+  assert.strictEqual(pickAudioFormat(onlyDrc251, { wantWebm: true }).itag, 251);
+  const explicitVi = pickAudioFormat(webmAudioFmts, { wantWebm: true, audioTrack: 'vi' });
+  assert.strictEqual(explicitVi.audioTrack.id, 'vi.3');
+  const dubVsOrig = [
+    { itag: 251, bitrate: 140000, mimeType: 'audio/webm; codecs="opus"', xtags: 'acont=dubbed-auto', audioTrack: { id: 'es.3', displayName: 'Spanish', isAutoDubbed: true, audioIsDefault: true } },
+    { itag: 251, bitrate: 135000, mimeType: 'audio/webm; codecs="opus"', xtags: 'acont=original', audioTrack: { id: 'ja.4', displayName: 'Japanese original' } },
+  ];
+  assert.strictEqual(pickAudioFormat(dubVsOrig, { wantWebm: true }).audioTrack.id, 'ja.4');
+
+  const mp4AudioFmts = [
+    { itag: 140, bitrate: 128000, mimeType: 'audio/mp4; codecs="mp4a.40.2"', xtags: 'drc=1:acont=original' },
+    { itag: 140, bitrate: 129000, mimeType: 'audio/mp4; codecs="mp4a.40.2"', xtags: 'acont=original' },
+    { itag: 141, bitrate: 256000, mimeType: 'audio/mp4; codecs="mp4a.40.2"', xtags: 'acont=original' },
+  ];
+  assert.strictEqual(pickAudioFormat(mp4AudioFmts, { wantWebm: false, preferPremium: true }).itag, 141);
+  const nonPremMp4 = pickAudioFormat(mp4AudioFmts, { wantWebm: false, preferPremium: false });
+  assert.strictEqual(nonPremMp4.itag, 140);
+  assert(!nonPremMp4.xtags.includes('drc'), 'Must prefer non-DRC 140 over DRC 140');
+
+  // Output template rendering & path-traversal sanitization
+  const renderedOk = renderOutputTemplate('%(playlist_index)s - %(title)s [%(resolution)s][%(id)s].%(ext)s', {
+    playlistIndex: 3,
+    title: 'Big Buck Bunny',
+    resolution: '1080p60',
+    videoId: 'aqz-KE-bpKQ',
+    ext: 'webm',
+  });
+  assert.strictEqual(renderedOk, '3 - Big Buck Bunny [1080p60][aqz-KE-bpKQ].webm');
+  const renderedEvil = renderOutputTemplate('%(title)s [%(id)s].%(ext)s', {
+    title: '../../evil:name*?',
+    videoId: 'aqz-KE-bpKQ',
+    ext: 'mp4',
+  });
+  assert(!renderedEvil.includes('..'), `Template must strip '..': ${renderedEvil}`);
+  assert(!renderedEvil.includes('/'), `Template must strip '/': ${renderedEvil}`);
+  assert(!renderedEvil.includes('\\'), `Template must strip '\\\\': ${renderedEvil}`);
+  assert(!/[:*?]/.test(renderedEvil), `Template must strip invalid filename chars: ${renderedEvil}`);
+
+  // Chapters, Playlist Items, SRT & VTT formatters
+  const chapters = parseChapters(
+    '0:00 Intro\n(01:30) Main Demo\n[1:02:05] - Closing Remarks\nNot a chapter',
+    4000
+  );
+  assert.strictEqual(chapters.length, 3);
+  assert.deepStrictEqual(chapters[0], { title: 'Intro', startTimeSec: 0, endTimeSec: 90 });
+  assert.deepStrictEqual(chapters[1], { title: 'Main Demo', startTimeSec: 90, endTimeSec: 3725 });
+  assert.deepStrictEqual(chapters[2], { title: 'Closing Remarks', startTimeSec: 3725, endTimeSec: 4000 });
+  assert.deepStrictEqual(parseChapters('0:00 Only one timestamp', 100), []);
+
+  assert.deepStrictEqual(parsePlaylistItems(null, 4), [1, 2, 3, 4]);
+  assert.deepStrictEqual(parsePlaylistItems('1-3, 5, 7:8, 2, 99', 10), [1, 2, 3, 5, 7, 8]);
+
+  const sampleJson3 = {
+    events: [
+      { tStartMs: 1500, dDurationMs: 2250, segs: [{ utf8: 'Hello ' }, { utf8: 'world' }] },
+      { tStartMs: 4000, dDurationMs: 500, segs: [{ utf8: '   ' }] },
+      { tStartMs: 3661005, dDurationMs: 1000, segs: [{ utf8: 'Second cue' }] },
+    ],
+  };
+  const srtOut = formatJson3ToSrt(sampleJson3);
+  assert(srtOut.includes('1\n00:00:01,500 --> 00:00:03,750\nHello world'), `Unexpected SRT: ${srtOut}`);
+  assert(srtOut.includes('2\n01:01:01,005 --> 01:01:02,005\nSecond cue'), `Unexpected SRT cue 2: ${srtOut}`);
+  const vttOut = formatJson3ToVtt(sampleJson3);
+  assert(vttOut.startsWith('WEBVTT\n\n'), `Unexpected VTT header: ${vttOut}`);
+  assert(vttOut.includes('00:00:01.500 --> 00:00:03.750\nHello world'), `Unexpected VTT cue 1: ${vttOut}`);
+  assert(vttOut.includes('01:01:01.005 --> 01:01:02.005\nSecond cue'), `Unexpected VTT cue 2: ${vttOut}`);
+
+  // Track ABR request builder (video bitfield 2 + height vs audio bitfield 1) & demuxUmpTrack
+  const videoFmtMsg = protobuf.buildFormatIdMsg(248, '1700000000000000');
+  const videoAbr = protobuf.buildTrackAbrRequestBytes(
+    {
+      trackType: 'video',
+      format: { height: 1080 },
+      fmtMsg: videoFmtMsg,
+      ustreamerBytes: new Uint8Array([0x08, 0x01]),
+      clientInfoMsg,
+      hasInit: false,
+    },
+    5000
+  );
+  const parsedVideoAbr = pbParseMessage(videoAbr);
+  const vCsEntry = parsedVideoAbr.get(1)[0];
+  const vCs = pbParseMessage(videoAbr, vCsEntry.valueOff, vCsEntry.valueOff + vCsEntry.valueLen);
+  assert.strictEqual(Number(vCs.get(40)[0].value), 2, 'Video ABR must set bitfield 40 = 2');
+  assert.strictEqual(Number(vCs.get(31)[0].value), 1080, 'Video ABR must include height in field 31');
+  assert(parsedVideoAbr.has(17) && !parsedVideoAbr.has(16), 'Video ABR must select field 17');
+
+  const audioAbr = protobuf.buildTrackAbrRequestBytes(
+    {
+      trackType: 'audio',
+      format: { itag: 251 },
+      fmtMsg,
+      ustreamerBytes: new Uint8Array([0x08, 0x01]),
+      clientInfoMsg,
+      hasInit: false,
+    },
+    5000
+  );
+  const parsedAudioAbr = pbParseMessage(audioAbr);
+  const aCsEntry = parsedAudioAbr.get(1)[0];
+  const aCs = pbParseMessage(audioAbr, aCsEntry.valueOff, aCsEntry.valueOff + aCsEntry.valueLen);
+  assert.strictEqual(Number(aCs.get(40)[0].value), 1, 'Audio ABR must set bitfield 40 = 1');
+  assert(!aCs.has(31), 'Audio ABR must not set video height field 31');
+  assert(parsedAudioAbr.has(16) && !parsedAudioAbr.has(17), 'Audio ABR must select field 16');
+
+  // demuxUmpTrack: exact itag + xtags match, fMP4 ftyp init detection, and redirect allowlist
+  const pbVarintField = (fn, val) => new Uint8Array([...pbEncodeVarint((fn << 3) | 0), ...pbEncodeVarint(val)]);
+  const makeUmpPart = (type, payload) => new Uint8Array([type, payload.length, ...payload]);
+  const makeTrackUmpSegment = (hid, itag, xtags, seq, payloadBytes) => {
+    const fmt = protobuf.buildFormatIdMsg(itag, 0, xtags);
+    const mh = pbConcatChunks([
+      pbVarintField(1, hid),
+      pbVarintField(3, itag),
+      pbVarintField(9, seq),
+      pbWrapLengthDelimited(13, fmt),
+    ]);
+    const dataPart = new Uint8Array([hid, ...payloadBytes]);
+    return pbConcatChunks([makeUmpPart(20, mh), makeUmpPart(21, dataPart)]);
+  };
+  const ftypInitBytes = new Uint8Array([0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const umpMix = pbConcatChunks([
+    makeTrackUmpSegment(1, 251, 'acont=original', 1, new Uint8Array([0xaa, 0xbb])),
+    makeTrackUmpSegment(2, 251, 'acont=dubbed-auto', 1, new Uint8Array([0xcc, 0xdd])),
+    makeTrackUmpSegment(3, 137, '', 0, ftypInitBytes),
+  ]);
+  const matchOrig = protobuf.demuxUmpTrack(umpMix, 251, 'acont=original');
+  assert.strictEqual(matchOrig.segments.length, 1);
+  assert.strictEqual(matchOrig.segments[0].itag, 251);
+  assert.deepStrictEqual(Array.from(matchOrig.segments[0].data), [0xaa, 0xbb]);
+  const matchMp4Init = protobuf.demuxUmpTrack(umpMix, 137, null);
+  assert.strictEqual(matchMp4Init.segments.length, 1);
+  assert.strictEqual(matchMp4Init.segments[0].isInit, true, 'Must detect fMP4 ftyp init segment');
+  const evilTrackDemux = protobuf.demuxUmpTrack(makeRedirectUmp('https://evil.com/videoplayback?a=1'), 248);
+  assert.strictEqual(evilTrackDemux.redirectUrl, null);
+  assert.strictEqual(evilTrackDemux.sabrError, true);
+  const okTrackDemux = protobuf.demuxUmpTrack(makeRedirectUmp(okRedirect), 248);
+  assert.strictEqual(okTrackDemux.redirectUrl, okRedirect);
+  assert.strictEqual(okTrackDemux.sabrError, false);
+
+  // Pure-JS muxer boundary & error handling (never throw on empty/invalid inputs)
+  assert.strictEqual(muxer.parseWebmContainer(new Uint8Array(0)), null);
+  assert.strictEqual(muxer.parseWebmContainer(new Uint8Array(24)), null);
+  assert.strictEqual(muxer.muxWebmVideoAudio(new Uint8Array(0), new Uint8Array(0)).ok, false);
+  assert.strictEqual(muxer.muxFmp4VideoAudio(new Uint8Array(0), new Uint8Array(0)).ok, false);
+  assert.strictEqual(muxer.remuxWebmOpusToOggOpus(new Uint8Array([1, 2, 3])).ok, false);
+  assert.strictEqual(muxer.finalizeWebmSingleTrack(new Uint8Array([1, 2, 3])).ok, false);
+
+  // CLI parseArgs: new video/audio/formats/playlist/subs commands, yt-dlp flags & backward compatibility
+  const pVideo = parseArgs(['video', '-Q', '1080p', '--no-audio', '--write-subs', '--sub-langs', 'en,vi', '--', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pVideo.command, 'video');
+  assert.strictEqual(pVideo.quality, '1080p');
+  assert.strictEqual(pVideo.includeAudio, false);
+  assert.strictEqual(pVideo.writeSubs, true);
+  assert.deepStrictEqual(pVideo.subLangs, ['en', 'vi']);
+  assert.deepStrictEqual(pVideo.positional, ['aqz-KE-bpKQ']);
+
+  assert.strictEqual(parseArgs(['dl-video', 'aqz-KE-bpKQ']).command, 'video');
+  const pAudio = parseArgs(['audio', '-x', '--ogg-opus', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pAudio.command, 'audio');
+  assert.strictEqual(pAudio.audioOnly, true);
+  assert.strictEqual(pAudio.remuxOggOpus, true);
+
+  assert.strictEqual(parseArgs(['formats', 'aqz-KE-bpKQ']).command, 'formats');
+  const pFlagF = parseArgs(['-F', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pFlagF.command, 'formats');
+  assert.strictEqual(pFlagF.listFormats, true);
+
+  const pPlaylist = parseArgs(['playlist', '--playlist-items', '1-3', '--download-archive', 'archive.txt', 'PL1234567890']);
+  assert.strictEqual(pPlaylist.command, 'playlist');
+  assert.strictEqual(pPlaylist.playlistItems, '1-3');
+  assert.strictEqual(pPlaylist.downloadArchive, 'archive.txt');
+
+  const pSubs = parseArgs(['subs', '--sub-format', 'vtt', 'jNQXAC9IVRw']);
+  assert.strictEqual(pSubs.command, 'subs');
+  assert.strictEqual(pSubs.subFormat, 'vtt');
+
+  const pExtractX = parseArgs(['download', '-x', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pExtractX.command, 'download');
+  assert.strictEqual(pExtractX.audioOnly, true);
+
+  // Backward-compatibility CLI routing assertions
+  const pCompatStream = parseArgs(['https://www.youtube.com/watch?v=aqz-KE-bpKQ', '-o', '-']);
+  assert.strictEqual(pCompatStream.command, 'stream');
+  assert.strictEqual(pCompatStream.output, '-');
+
+  const pCompatDlAudio = parseArgs(['download', '-f', '251', '--', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pCompatDlAudio.command, 'download');
+  assert.strictEqual(pCompatDlAudio.itag, 251);
+  assert.strictEqual(pCompatDlAudio.formatExpr, '251');
+  assert.deepStrictEqual(pCompatDlAudio.positional, ['aqz-KE-bpKQ']);
+
   clearContextCache();
   clearDecipherCache();
 
-  console.log('Offline Protobuf, UMP, WebM, Speed (0.10x..4.00x) & Security unit tests OK.');
+  console.log('Offline Protobuf, UMP, WebM, Muxer, Formats, Templates, CLI & Security unit tests OK.');
 }
 
 async function runVerification() {
@@ -300,7 +602,7 @@ async function runVerification() {
       assert.strictEqual(healthResp.status, 200);
       const healthJson = await healthResp.json();
       assert.strictEqual(healthJson.ok, true);
-      assert.strictEqual(healthJson.version, '1.1.3');
+      assert.strictEqual(healthJson.version, '1.2.0');
 
       const infoResp = await fetch(`${baseUrl}/info?v=${testVideoId}&itag=251&guest=1&speed=1,50`);
       assert.strictEqual(infoResp.status, 200);
@@ -325,6 +627,75 @@ async function runVerification() {
       abortCtrl.abort();
     } finally {
       await srv.close();
+    }
+
+    console.log('\n=== [4/4] Testing Video, Muxer, Subtitles, Playlist & New HTTP Endpoints ===');
+    const fmtInfo = await listFormats(testVideoId, { guest: true });
+    assert(Array.isArray(fmtInfo.videoFormats) && fmtInfo.videoFormats.length > 0, 'Expected videoFormats');
+    const topHeight = Math.max(...fmtInfo.videoFormats.map(f => Number(f.height) || 0));
+    assert(topHeight >= 1080, `Expected top height >= 1080, got ${topHeight}`);
+    assert(Array.isArray(fmtInfo.audioFormats) && fmtInfo.audioFormats.length > 0, 'Expected audioFormats');
+    const fmtTable = formatFormatsTable(fmtInfo);
+    assert(typeof fmtTable === 'string' && fmtTable.length > 50 && fmtTable.includes(testVideoId), 'Expected non-empty formats table');
+    console.log(`listFormats OK: ${fmtInfo.videoFormats.length} video (top ${topHeight}p), ${fmtInfo.audioFormats.length} audio`);
+
+    const shortVideoId = 'jNQXAC9IVRw';
+    const tWebm0 = Date.now();
+    const webmRes = await downloadVideo(shortVideoId, null, { guest: true, container: 'webm' });
+    assert(webmRes.buffer && webmRes.buffer.length > 100000, `Expected WebM buffer > 100KB, got ${webmRes.buffer?.length}`);
+    assert.strictEqual(webmRes.buffer[0], 0x1a);
+    assert.strictEqual(webmRes.buffer[1], 0x45);
+    assert.strictEqual(webmRes.buffer[2], 0xdf);
+    assert.strictEqual(webmRes.buffer[3], 0xa3);
+    assert.strictEqual(webmRes.includeAudio, true);
+    assert(webmRes.audioFormat && webmRes.audioFormat.itag > 0, 'Expected muxed audioFormat.itag');
+    console.log(`downloadVideo (WebM) OK in ${Date.now() - tWebm0}ms: ${(webmRes.buffer.length / 1024).toFixed(1)} KB (v=${webmRes.videoFormat.itag}+a=${webmRes.audioFormat.itag})`);
+
+    const tMp40 = Date.now();
+    const mp4Res = await downloadVideo(shortVideoId, null, { guest: true, container: 'mp4' });
+    assert(mp4Res.buffer && mp4Res.buffer.length > 100000, `Expected MP4 buffer > 100KB, got ${mp4Res.buffer?.length}`);
+    assert.strictEqual(mp4Res.buffer[4], 0x66);
+    assert.strictEqual(mp4Res.buffer[5], 0x74);
+    assert.strictEqual(mp4Res.buffer[6], 0x79);
+    assert.strictEqual(mp4Res.buffer[7], 0x70);
+    assert(mp4Res.buffer.includes(Buffer.from('moov')), 'Expected ISO BMFF moov box');
+    assert(mp4Res.buffer.includes(Buffer.from('moof')), 'Expected ISO BMFF moof box');
+    console.log(`downloadVideo (fMP4) OK in ${Date.now() - tMp40}ms: ${(mp4Res.buffer.length / 1024).toFixed(1)} KB (v=${mp4Res.videoFormat.itag}+a=${mp4Res.audioFormat.itag})`);
+
+    const subs = await getSubtitles(shortVideoId, { guest: true, lang: 'en', format: 'srt' });
+    assert(Array.isArray(subs) && subs.length >= 1, 'Expected at least 1 English subtitle track');
+    assert(subs[0].content.includes('-->'), 'Expected SRT timestamp arrow -->');
+    console.log(`getSubtitles (en/srt) OK: ${subs[0].content.length} chars`);
+
+    const testPlaylistId = 'PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf';
+    const playlist = await getPlaylist(testPlaylistId, 3);
+    assert(Array.isArray(playlist.items) && playlist.items.length >= 1, 'Expected playlist items >= 1');
+    assert(/^[a-zA-Z0-9_-]{11}$/.test(playlist.items[0].videoId), `Invalid playlist videoId: ${playlist.items[0].videoId}`);
+    console.log(`getPlaylist OK: "${playlist.title}" (${playlist.items.length} items, first=${playlist.items[0].videoId})`);
+
+    const srv2 = await startServer({ port: 0, host: '127.0.0.1' });
+    const baseUrl2 = `http://127.0.0.1:${srv2.port}`;
+    try {
+      const fResp = await fetch(`${baseUrl2}/formats?v=${shortVideoId}&guest=1`);
+      assert.strictEqual(fResp.status, 200);
+      const fJson = await fResp.json();
+      assert.strictEqual(fJson.videoId, shortVideoId);
+      assert(Array.isArray(fJson.videoFormats) && fJson.videoFormats.length > 0);
+      assert(Array.isArray(fJson.audioFormats) && fJson.audioFormats.length > 0);
+
+      const plResp = await fetch(`${baseUrl2}/playlist?list=${testPlaylistId}&limit=2`);
+      assert.strictEqual(plResp.status, 200);
+      const plJson = await plResp.json();
+      assert.strictEqual(plJson.playlistId, testPlaylistId);
+      assert(Array.isArray(plJson.items) && plJson.items.length >= 1 && plJson.items.length <= 2);
+
+      const subResp = await fetch(`${baseUrl2}/subtitles?v=${shortVideoId}&lang=en&format=srt`);
+      assert.strictEqual(subResp.status, 200);
+      const subText = await subResp.text();
+      assert(subText.includes('-->'), 'Expected SRT content from HTTP /subtitles');
+      console.log(`HTTP /formats, /playlist (${plJson.items.length} items), /subtitles (${subText.length} chars) OK.`);
+    } finally {
+      await srv2.close();
     }
   } catch (err) {
     if (process.env.CI) {

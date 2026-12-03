@@ -71,7 +71,7 @@ function extractVideoId(input) {
   return null;
 }
 
-function sanitizeFilename(title, author = '', itag = 251) {
+function sanitizeFilename(title, author = '', itag = 251, extOverride = null) {
   let cleanTitle = (title || 'Audio Track').trim().replace(/\s*-\s*YouTube(\s*Music)?$/i, '');
   let cleanAuthor = (author || '').trim().replace(/\s*-\s*Topic$/i, '');
 
@@ -103,7 +103,8 @@ function sanitizeFilename(title, author = '', itag = 251) {
   }
   if (!name) name = 'Audio Track';
 
-  const ext = Number(itag) === 141 || Number(itag) === 140 ? 'm4a' : 'opus';
+  const defaultExt = Number(itag) === 141 || Number(itag) === 140 ? 'm4a' : 'opus';
+  const ext = (extOverride || defaultExt).replace(/^\./, '');
   name = name.replace(new RegExp(`\\.${ext}$`, 'i'), '').replace(/[\s._-]+$/, '');
   return `${name}.${ext}`;
 }
@@ -349,6 +350,167 @@ async function searchVideos(query, limit = 5) {
 
   walk(data.contents);
   return results.slice(0, limit);
+}
+
+function parseDurationText(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const parts = text.trim().split(':').map(n => Number(n));
+  if (parts.some(n => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts.length === 1 ? parts[0] : 0;
+}
+
+function parseChapters(description, durationSec = 0) {
+  if (!description || typeof description !== 'string') return [];
+  const raw = [];
+  const seen = new Set();
+  const re = /^(?:\[|\()?(\d{1,2}:\d{2}(?::\d{2})?)(?:\]|\))?[\s\-–—|:]+(.+)$/;
+  for (const line of description.split(/\r?\n/)) {
+    const m = line.trim().match(re);
+    if (!m) continue;
+    const startSec = parseDurationText(m[1]);
+    const title = m[2].trim();
+    if (!title || seen.has(startSec)) continue;
+    seen.add(startSec);
+    raw.push({ title, startTimeSec: startSec });
+  }
+  if (raw.length < 2) return [];
+  raw.sort((a, b) => a.startTimeSec - b.startTimeSec);
+  return raw.map((ch, idx) => ({
+    title: ch.title,
+    startTimeSec: ch.startTimeSec,
+    endTimeSec: idx + 1 < raw.length
+      ? raw[idx + 1].startTimeSec
+      : Math.max(ch.startTimeSec, Number(durationSec) || ch.startTimeSec),
+  }));
+}
+
+function extractPlaylistId(input) {
+  if (!input || typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (/^(PL|UU|LL|RD|OLAK5uy_)[a-zA-Z0-9_-]{10,}$/.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const rawUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://')
+      ? trimmed
+      : `https://${trimmed}`;
+    const listId = new URL(rawUrl).searchParams.get('list');
+    if (listId && /^[a-zA-Z0-9_-]{10,}$/.test(listId)) return listId;
+  } catch (e) {}
+  return null;
+}
+
+async function getPlaylist(playlistIdOrUrl, limit = 100) {
+  const listId = extractPlaylistId(playlistIdOrUrl);
+  if (!listId) {
+    throw new Error(`Invalid playlist ID or URL: ${playlistIdOrUrl}`);
+  }
+  const guestVd = await getGuestVisitorData(false);
+  const browseUrl = [
+    'https://www.youtube.com/youtubei/v1/browse',
+    '?prettyPrint=false',
+  ].join('');
+  const res = await fetch(browseUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-YouTube-Client-Name': '1',
+      'X-YouTube-Client-Version': '2.20260728.01.00',
+      ...(guestVd ? { 'X-Goog-Visitor-Id': guestVd } : {}),
+      'User-Agent': WEB_USER_AGENT,
+    },
+    signal: AbortSignal.timeout(15000),
+    body: JSON.stringify({
+      context: {
+        client: {
+          clientName: 'WEB',
+          clientVersion: '2.20260728.01.00',
+          hl: 'en',
+          gl: 'US',
+          ...(guestVd ? { visitorData: guestVd } : {}),
+        },
+      },
+      browseId: listId.startsWith('VL') ? listId : `VL${listId}`,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`InnerTube playlist HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  const title =
+    data?.header?.playlistHeaderRenderer?.title?.simpleText ||
+    data?.header?.pageHeaderRenderer?.pageTitle ||
+    data?.metadata?.playlistMetadataRenderer?.title ||
+    'YouTube Playlist';
+  const items = [];
+  const seen = new Set();
+
+  function addItem(item) {
+    if (!item.videoId || seen.has(item.videoId) || items.length >= limit) return;
+    seen.add(item.videoId);
+    items.push({
+      videoId: item.videoId,
+      url: `https://www.youtube.com/watch?v=${item.videoId}`,
+      title: item.title || 'Unknown',
+      author: item.author || '',
+      durationSec: Number(item.durationSec) || parseDurationText(item.durationText),
+      durationText: item.durationText || '',
+      thumbnail: item.thumbnail || null,
+    });
+  }
+
+  function walkPlaylist(obj) {
+    if (!obj || typeof obj !== 'object' || items.length >= limit) return;
+    const pvr = obj.playlistVideoRenderer || obj.playlistPanelVideoRenderer;
+    if (pvr && pvr.videoId) {
+      addItem({
+        videoId: pvr.videoId,
+        title: pvr.title?.runs?.map(r => r.text).join('') || pvr.title?.simpleText,
+        author: pvr.shortBylineText?.runs?.[0]?.text || '',
+        durationSec: Number(pvr.lengthSeconds || 0),
+        durationText: pvr.lengthText?.simpleText || '',
+        thumbnail: pvr.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || null,
+      });
+      return;
+    }
+    const lvm = obj.lockupViewModel;
+    if (lvm && lvm.contentId && /^[a-zA-Z0-9_-]{11}$/.test(lvm.contentId)) {
+      const meta = lvm.metadata?.lockupMetadataViewModel;
+      const rows = meta?.metadata?.contentMetadataViewModel?.metadataRows || [];
+      const author = rows[0]?.metadataParts?.[0]?.text?.content || '';
+      const img = lvm.contentImage?.thumbnailViewModel;
+      const thumb = img?.image?.sources?.slice(-1)?.[0]?.url || null;
+      let durText = '';
+      for (const ov of (img?.overlays || [])) {
+        const badges = ov?.thumbnailBottomOverlayViewModel?.badges || [];
+        const bText = badges[0]?.thumbnailBadgeViewModel?.text;
+        if (bText && /^\d+:\d{2}/.test(bText)) {
+          durText = bText;
+          break;
+        }
+      }
+      addItem({
+        videoId: lvm.contentId,
+        title: meta?.title?.content || 'Unknown',
+        author,
+        durationText: durText,
+        thumbnail: thumb,
+      });
+      return;
+    }
+    for (const v of Object.values(obj)) {
+      if (Array.isArray(v)) {
+        for (const item of v) walkPlaylist(item);
+      } else if (v && typeof v === 'object') {
+        walkPlaylist(v);
+      }
+    }
+  }
+
+  walkPlaylist(data.contents);
+  return { playlistId: listId, title, count: items.length, items };
 }
 
 // ─── TVHTML5 PLAYER CALL (GUEST OR AUTHENTICATED 774) ───────────────
@@ -639,8 +801,133 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
   );
 }
 
+/**
+ * Resolves full adaptive video/audio formats, captions, and SABR context.
+ * Uses authenticated TVHTML5 when a TV OAuth token is available (unlocking
+ * Premium high-bitrate video & 774/141 audio), or Anonymous Guest TVHTML5.
+ */
+async function resolveMediaFormats(videoIdOrQuery, options = {}) {
+  const normalizedInput = String(videoIdOrQuery || '').trim();
+  const forceGuest = Boolean(options.guest);
+  let videoId = extractVideoId(normalizedInput);
+  if (!videoId) {
+    const searchRes = await searchVideos(normalizedInput, 1);
+    if (!searchRes.length) {
+      throw new Error(`Could not resolve video for "${normalizedInput}"`);
+    }
+    videoId = searchRes[0].videoId;
+  }
+
+  const oembedPromise = fetchOembedMeta(videoId);
+  const playerCtx = await getPlayerContext(false);
+  const sts = playerCtx?.sts || 20732;
+  const tvToken = !forceGuest ? await getValidTvAccessToken(options.accessToken) : null;
+
+  let playerData = null;
+  let isGuest = true;
+
+  if (tvToken && !forceGuest) {
+    try {
+      const authData = await fetchTvPlayer(videoId, { guest: false, accessToken: tvToken, sts });
+      if (authData?.playabilityStatus?.status === 'OK' && authData.streamingData) {
+        playerData = authData;
+        isGuest = false;
+      }
+    } catch (e) {}
+  }
+
+  if (!playerData) {
+    let guestData = await fetchTvPlayer(videoId, { guest: true, sts });
+    if (guestData?.playabilityStatus?.status !== 'OK' || !guestData.streamingData) {
+      await getGuestVisitorData(true);
+      guestData = await fetchTvPlayer(videoId, { guest: true, sts });
+    }
+    if (guestData?.playabilityStatus?.status !== 'OK' || !guestData.streamingData) {
+      const reason =
+        guestData?.playabilityStatus?.reason ||
+        guestData?.playabilityStatus?.status ||
+        'UNPLAYABLE';
+      throw new Error(`Guest TVHTML5 failed for ${videoId}: ${reason}`);
+    }
+    playerData = guestData;
+    isGuest = true;
+  }
+
+  const allFormats = playerData.streamingData.adaptiveFormats || [];
+  const videoFormats = allFormats
+    .filter(f => String(f.mimeType || '').includes('video/'))
+    .sort((a, b) => {
+      const hDiff = (Number(b.height) || 0) - (Number(a.height) || 0);
+      if (hDiff !== 0) return hDiff;
+      const fpsDiff = (Number(b.fps) || 0) - (Number(a.fps) || 0);
+      if (fpsDiff !== 0) return fpsDiff;
+      return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+    });
+  const audioFormats = allFormats
+    .filter(f => String(f.mimeType || '').includes('audio/'))
+    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+
+  const sabrUrl = playerData.streamingData.serverAbrStreamingUrl || null;
+  const ustreamerConfig =
+    playerData.streamingData.ustreamerConfig ||
+    playerData.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig
+      ?.videoPlaybackUstreamerConfig ||
+    null;
+
+  const vd = playerData.videoDetails || {};
+  const oembed = !vd.title || !vd.author ? await oembedPromise : null;
+  const thumbs = vd.thumbnail?.thumbnails;
+  const captions = (playerData.captions?.playerCaptionsTracklistRenderer?.captionTracks || []).map(
+    c => ({
+      languageCode: c.languageCode,
+      name: c.name?.simpleText || c.name?.runs?.[0]?.text || c.languageCode,
+      kind: c.kind || 'standard',
+      isAutoGenerated: c.kind === 'asr',
+      baseUrl: c.baseUrl,
+    })
+  );
+
+  const hasPremiumAudio = audioFormats.some(f => f.itag === 774 || f.itag === 141);
+  const hasPremiumVideo = videoFormats.some(
+    f => f.itag === 356 || f.itag === 616 || /premium/i.test(String(f.qualityLabel || ''))
+  );
+  const mf = playerData.microformat?.playerMicroformatRenderer || {};
+  const durationSec = Number(vd.lengthSeconds || 0);
+  const description = vd.shortDescription || '';
+
+  return {
+    videoId,
+    url: `https://www.youtube.com/watch?v=${videoId}`,
+    title: vd.title || oembed?.title || 'YouTube Video',
+    author: vd.author || oembed?.author_name || '',
+    channelId: vd.channelId || null,
+    durationSec,
+    durationMs: durationSec * 1000,
+    viewCount: vd.viewCount ? Number(vd.viewCount) : null,
+    publishDate: mf.publishDate || null,
+    uploadDate: mf.uploadDate || null,
+    category: mf.category || null,
+    description,
+    chapters: parseChapters(description, durationSec),
+    keywords: Array.isArray(vd.keywords) ? vd.keywords : [],
+    thumbnail: thumbs?.slice(-1)?.[0]?.url || oembed?.thumbnail_url || null,
+    isGuest,
+    hasPremiumAudio,
+    hasPremiumVideo,
+    videoFormats,
+    audioFormats,
+    captions,
+    sabrUrl,
+    ustreamerConfig,
+    clientVersion: TV_CLIENT_VERSION,
+  };
+}
+
 module.exports = {
   extractVideoId,
+  extractPlaylistId,
+  parseDurationText,
+  parseChapters,
   sanitizeFilename,
   getGuestVisitorData,
   loadStoredAuth,
@@ -649,6 +936,8 @@ module.exports = {
   pollTvDeviceToken,
   getValidTvAccessToken,
   searchVideos,
+  getPlaylist,
   resolveSabrContext,
+  resolveMediaFormats,
   clearContextCache,
 };

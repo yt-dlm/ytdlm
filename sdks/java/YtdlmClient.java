@@ -204,6 +204,93 @@ public class YtdlmClient {
         return sb.toString();
     }
 
+    /**
+     * Fetches available video and audio formats JSON from the `ytdlm serve` HTTP gateway.
+     */
+    public String getFormatsJsonViaHttp(String videoUrlOrQuery) throws IOException, InterruptedException {
+        String encodedV = URLEncoder.encode(videoUrlOrQuery, StandardCharsets.UTF_8);
+        String guestFlag = this.forceGuest ? "1" : "0";
+        String url = String.format("%s/formats?v=%s&guest=%s",
+                this.serverUrl, encodedV, guestFlag);
+
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .GET()
+                .build();
+
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) {
+            throw new IOException("ytdlm HTTP /formats error " + resp.statusCode() + ": " + resp.body());
+        }
+        return resp.body();
+    }
+
+    /**
+     * Fetches playlist metadata and items JSON from the `ytdlm serve` HTTP gateway.
+     */
+    public String getPlaylistJsonViaHttp(String playlistUrlOrId, int limit) throws IOException, InterruptedException {
+        String encodedList = URLEncoder.encode(playlistUrlOrId, StandardCharsets.UTF_8);
+        int safeLimit = Math.max(1, limit);
+        String url = String.format(Locale.US, "%s/playlist?list=%s&limit=%d",
+                this.serverUrl, encodedList, safeLimit);
+
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .GET()
+                .build();
+
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) {
+            throw new IOException("ytdlm HTTP /playlist error " + resp.statusCode() + ": " + resp.body());
+        }
+        return resp.body();
+    }
+
+    /**
+     * Downloads video (and audio by default) via CLI (`ytdlm video ... -- <url>`).
+     */
+    public String downloadVideoViaCli(
+            String videoUrlOrQuery,
+            String outputPath,
+            String quality,
+            boolean includeAudio) throws IOException, InterruptedException {
+        String resolvedQuality = (quality != null && !quality.isBlank()) ? quality : "highest";
+        String resolvedOutput = (outputPath != null && !outputPath.isBlank()) ? outputPath : ".";
+        List<String> cmd = buildCommand(
+                "video",
+                "-Q", resolvedQuality,
+                "-o", resolvedOutput,
+                "-q"
+        );
+        if (!includeAudio) {
+            cmd.add("--no-audio");
+        }
+        if (this.forceGuest) {
+            cmd.add("--guest");
+        }
+        cmd.add("--");
+        cmd.add(videoUrlOrQuery);
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        Process proc = pb.start();
+        StringBuilder err = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(proc.getErrorStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                err.append(line).append('\n');
+            }
+        }
+        int code = proc.waitFor();
+        if (code != 0) {
+            throw new IOException("ytdlm video CLI exited with code " + code + ": " + err.toString().trim());
+        }
+        return resolvedOutput;
+    }
+
     private List<String> buildCommand(String... args) {
         List<String> cmd = new ArrayList<>();
         if (this.binaryPath.endsWith(".js")) {

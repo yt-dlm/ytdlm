@@ -3,13 +3,15 @@
 const http = require('http');
 const crypto = require('crypto');
 const { createSabrAudioStream, createContinuousAudioStream } = require('./sabr-stream');
-const { resolveSabrContext, searchVideos } = require('./innertube');
+const { resolveSabrContext, searchVideos, getPlaylist } = require('./innertube');
 const { normalizePlaybackSpeed, buildAtempoFilter } = require('./webm');
+const { listFormats, getSubtitles } = require('./video-downloader');
 const { version } = require('../package.json');
 
 const MAX_URL_LEN = 4096;
 const MAX_PARAM_LEN = 2048;
 const MAX_TRACK_LIST = 50;
+const JSON_CT = 'application/json; charset=utf-8';
 
 function timingSafeMatch(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -18,19 +20,27 @@ function timingSafeMatch(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
+function sendJson(req, res, statusCode, payload) {
+  res.writeHead(statusCode, { 'Content-Type': JSON_CT });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(JSON.stringify(payload));
+}
+
 /**
  * Starts a local HTTP streaming & metadata gateway server for multi-language media applications
  * (Node.js, Python, Java, Rust, Go, C#).
  *
  * Endpoints:
  *   GET /stream?v=<url_or_id_or_query>&itag=251&guest=1&start=0&speed=1.0
- *       -> Streams live WebM/Opus audio chunks (Content-Type: audio/webm; codecs="opus")
  *   GET /info?v=<url_or_id_or_query>&itag=251&guest=1&speed=1.0
- *       -> Returns JSON metadata (videoId, title, author, durationMs, itag, bitrate, mode, speed, etc.)
  *   GET /search?q=<query>&limit=5
- *       -> Returns JSON array of YouTube search results
+ *   GET /formats?v=<id_or_url>&guest=0|1
+ *   GET /playlist?list=<id_or_url>&limit=50
+ *   GET /subtitles?v=<id_or_url>&lang=en&format=srt|vtt|json3&auto=0|1
  *   GET /health
- *       -> Returns { ok: true, service: "ytdlm" }
  */
 function startServer(options = {}) {
   const port = options.port !== undefined ? Number(options.port) : Number(process.env.YTDLM_PORT || 8787);
@@ -54,8 +64,7 @@ function startServer(options = {}) {
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      sendJson(req, res, 405, { error: 'Method Not Allowed' });
       return;
     }
 
@@ -63,16 +72,14 @@ function startServer(options = {}) {
       const rawKey = req.headers['x-api-key'] || req.headers['authorization'] || '';
       const provided = String(rawKey).replace(/^Bearer\s+/i, '');
       if (!timingSafeMatch(provided, String(apiKey))) {
-        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        sendJson(req, res, 401, { error: 'Unauthorized' });
         return;
       }
     }
 
     const rawReqUrl = req.url || '/';
     if (rawReqUrl.length > MAX_URL_LEN) {
-      res.writeHead(414, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'URI Too Long' }));
+      sendJson(req, res, 414, { error: 'URI Too Long' });
       return;
     }
 
@@ -80,23 +87,26 @@ function startServer(options = {}) {
     try {
       parsedUrl = new URL(rawReqUrl, `http://${req.headers.host || `${host}:${boundPort}`}`);
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Invalid URL' }));
+      sendJson(req, res, 400, { error: 'Invalid URL' });
       return;
     }
 
     const pathname = parsedUrl.pathname;
 
     if (pathname === '/health' || pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          service: 'ytdlm',
-          version,
-          endpoints: ['/stream?v=<id_or_url>&speed=1.0', '/info?v=<id_or_url>', '/search?q=<query>'],
-        })
-      );
+      sendJson(req, res, 200, {
+        ok: true,
+        service: 'ytdlm',
+        version,
+        endpoints: [
+          '/stream?v=<id_or_url>&speed=1.0',
+          '/info?v=<id_or_url>',
+          '/search?q=<query>',
+          '/formats?v=<id_or_url>',
+          '/playlist?list=<id_or_url>&limit=50',
+          '/subtitles?v=<id_or_url>&lang=en&format=srt',
+        ],
+      });
       return;
     }
 
@@ -105,17 +115,105 @@ function startServer(options = {}) {
       const rawLim = Number(parsedUrl.searchParams.get('limit') || 5);
       const limit = Math.min(20, Math.max(1, Number.isFinite(rawLim) ? Math.floor(rawLim) : 5));
       if (!q.trim() || q.length > MAX_PARAM_LEN) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Invalid query parameter ?q=' }));
+        sendJson(req, res, 400, { error: 'Invalid query parameter ?q=' });
         return;
       }
       try {
         const results = await searchVideos(q, limit);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ query: q, results }));
+        sendJson(req, res, 200, { query: q, results });
       } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: err.message || String(err) }));
+        sendJson(req, res, 500, { error: err.message || String(err) });
+      }
+      return;
+    }
+
+    if (pathname === '/formats') {
+      const v = parsedUrl.searchParams.get('v') || parsedUrl.searchParams.get('url') || '';
+      const guestParam = parsedUrl.searchParams.get('guest');
+      const guest = guestParam === null ? undefined : guestParam !== '0' && guestParam !== 'false';
+      if (!v.trim() || v.length > MAX_PARAM_LEN) {
+        sendJson(req, res, 400, { error: 'Invalid parameter ?v=' });
+        return;
+      }
+      try {
+        const data = await listFormats(v, { guest });
+        sendJson(req, res, 200, data);
+      } catch (err) {
+        sendJson(req, res, 500, { error: err.message || String(err) });
+      }
+      return;
+    }
+
+    if (pathname === '/playlist') {
+      const list =
+        parsedUrl.searchParams.get('list') ||
+        parsedUrl.searchParams.get('url') ||
+        parsedUrl.searchParams.get('id') ||
+        '';
+      const rawLim = Number(parsedUrl.searchParams.get('limit') || 50);
+      const limit = Math.min(100, Math.max(1, Number.isFinite(rawLim) ? Math.floor(rawLim) : 50));
+      if (!list.trim() || list.length > MAX_PARAM_LEN) {
+        sendJson(req, res, 400, { error: 'Invalid parameter ?list=' });
+        return;
+      }
+      try {
+        const data = await getPlaylist(list, limit);
+        sendJson(req, res, 200, data);
+      } catch (err) {
+        sendJson(req, res, 500, { error: err.message || String(err) });
+      }
+      return;
+    }
+
+    if (pathname === '/subtitles') {
+      const v = parsedUrl.searchParams.get('v') || parsedUrl.searchParams.get('url') || '';
+      const lang = parsedUrl.searchParams.get('lang') || '';
+      const rawFmt = String(parsedUrl.searchParams.get('format') || 'srt').toLowerCase();
+      const format = rawFmt === 'vtt' || rawFmt === 'json3' ? rawFmt : 'srt';
+      const autoParam = parsedUrl.searchParams.get('auto');
+      const includeAuto = autoParam === '1' || autoParam === 'true';
+      const guestParam = parsedUrl.searchParams.get('guest');
+      const guest = guestParam === null ? undefined : guestParam !== '0' && guestParam !== 'false';
+
+      if (!v.trim() || v.length > MAX_PARAM_LEN) {
+        sendJson(req, res, 400, { error: 'Invalid parameter ?v=' });
+        return;
+      }
+      if (lang.length > MAX_PARAM_LEN) {
+        sendJson(req, res, 400, { error: 'Invalid parameter ?lang=' });
+        return;
+      }
+
+      try {
+        const subs = await getSubtitles(v, {
+          lang: lang || undefined,
+          format,
+          includeAuto,
+          guest,
+        });
+        if (!subs || subs.length === 0) {
+          sendJson(req, res, 404, { error: 'No subtitles found' });
+          return;
+        }
+        const sub = subs[0];
+        const ct =
+          format === 'json3'
+            ? JSON_CT
+            : format === 'vtt'
+              ? 'text/vtt; charset=utf-8'
+              : 'text/plain; charset=utf-8';
+        res.writeHead(200, {
+          'Content-Type': ct,
+          'X-Subtitle-Lang': String(sub.languageCode || ''),
+          'X-Subtitle-Format': format,
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(sub.content);
+        }
+      } catch (err) {
+        sendJson(req, res, 500, { error: err.message || String(err) });
       }
       return;
     }
@@ -132,8 +230,7 @@ function startServer(options = {}) {
       const atempoFilter = buildAtempoFilter(speed, { preservePitch });
 
       if (!v.trim() || v.length > MAX_PARAM_LEN) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Invalid parameter ?v=' }));
+        sendJson(req, res, 400, { error: 'Invalid parameter ?v=' });
         return;
       }
 
@@ -143,33 +240,29 @@ function startServer(options = {}) {
         if (speed !== 1.0) qs.set('speed', String(speed));
         if (!preservePitch) qs.set('preservePitch', '0');
         const streamUrl = `http://${host}:${boundPort}/stream?${qs.toString()}`;
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            videoId: ctx.videoId,
-            url: `https://www.youtube.com/watch?v=${ctx.videoId}`,
-            title: ctx.title,
-            author: ctx.author,
-            durationSec: ctx.durationSec,
-            durationMs: ctx.durationMs,
-            effectiveDurationMs: Math.round((ctx.durationMs || 0) / speed),
-            thumbnail: ctx.thumbnail,
-            itag: ctx.itag,
-            mimeType: ctx.mimeType,
-            bitrate: ctx.bitrate,
-            sampleRate: ctx.sampleRate,
-            channels: ctx.channels,
-            isGuest: ctx.isGuest,
-            mode: ctx.mode,
-            speed,
-            preservePitch,
-            atempoFilter,
-            streamUrl,
-          })
-        );
+        sendJson(req, res, 200, {
+          videoId: ctx.videoId,
+          url: `https://www.youtube.com/watch?v=${ctx.videoId}`,
+          title: ctx.title,
+          author: ctx.author,
+          durationSec: ctx.durationSec,
+          durationMs: ctx.durationMs,
+          effectiveDurationMs: Math.round((ctx.durationMs || 0) / speed),
+          thumbnail: ctx.thumbnail,
+          itag: ctx.itag,
+          mimeType: ctx.mimeType,
+          bitrate: ctx.bitrate,
+          sampleRate: ctx.sampleRate,
+          channels: ctx.channels,
+          isGuest: ctx.isGuest,
+          mode: ctx.mode,
+          speed,
+          preservePitch,
+          atempoFilter,
+          streamUrl,
+        });
       } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: err.message || String(err) }));
+        sendJson(req, res, 500, { error: err.message || String(err) });
       }
       return;
     }
@@ -190,8 +283,7 @@ function startServer(options = {}) {
       const atempoFilter = buildAtempoFilter(speed, { preservePitch });
 
       if (!v.trim() || v.length > MAX_PARAM_LEN) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Invalid parameter ?v=' }));
+        sendJson(req, res, 400, { error: 'Invalid parameter ?v=' });
         return;
       }
 
@@ -200,8 +292,7 @@ function startServer(options = {}) {
         : null;
 
       if (trackList && trackList.length > MAX_TRACK_LIST) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: `Too many tracks (max ${MAX_TRACK_LIST})` }));
+        sendJson(req, res, 400, { error: `Too many tracks (max ${MAX_TRACK_LIST})` });
         return;
       }
 
@@ -248,8 +339,7 @@ function startServer(options = {}) {
       audioStream.on('error', err => {
         if (!headersSent && !res.writableEnded) {
           headersSent = true;
-          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: err.message || String(err) }));
+          sendJson(req, res, 500, { error: err.message || String(err) });
         } else if (!res.writableEnded) {
           res.destroy(err);
         }
@@ -265,8 +355,7 @@ function startServer(options = {}) {
       return;
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Not Found' }));
+    sendJson(req, res, 404, { error: 'Not Found' });
   });
 
   return new Promise((resolve, reject) => {

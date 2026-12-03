@@ -290,3 +290,77 @@ class YtdlmClient:
         cmd.extend(["--", url_or_query])
         subprocess.check_call(cmd)
         return output_path
+
+    def list_formats(self, url_or_query: str) -> Dict[str, Any]:
+        """Lists available video and audio formats (including Premium tracks when authenticated)."""
+        if self.server_url:
+            params = urllib.parse.urlencode(
+                {
+                    "v": url_or_query,
+                    "guest": "1" if self.force_guest else "0",
+                }
+            )
+            req_url = _validate_http_url(self.server_url) + f"/formats?{params}"
+            with urllib.request.urlopen(req_url, timeout=15) as resp:  # nosec B310
+                return json.loads(resp.read().decode("utf-8"))
+
+        cmd = self._build_cmd("formats", "-j", "-q")
+        if self.force_guest:
+            cmd.append("--guest")
+        cmd.extend(["--", url_or_query])
+        out = subprocess.check_output(cmd, text=True, encoding="utf-8")
+        return json.loads(out)
+
+    def get_playlist(self, playlist_url_or_id: str, limit: int = 100) -> Dict[str, Any]:
+        """Fetches playlist metadata and items via HTTP gateway or CLI."""
+        safe_limit = max(1, int(limit))
+        if self.server_url:
+            params = urllib.parse.urlencode(
+                {
+                    "list": playlist_url_or_id,
+                    "limit": str(safe_limit),
+                }
+            )
+            req_url = _validate_http_url(self.server_url) + f"/playlist?{params}"
+            with urllib.request.urlopen(req_url, timeout=15) as resp:  # nosec B310
+                return json.loads(resp.read().decode("utf-8"))
+
+        cmd = self._build_cmd("playlist", "-n", str(safe_limit), "-j", "-q", "--", playlist_url_or_id)
+        out = subprocess.check_output(cmd, text=True, encoding="utf-8")
+        return json.loads(out)
+
+    def download_video(
+        self,
+        url_or_query: str,
+        output_path: str = ".",
+        quality: str = "highest",
+        container: str = "auto",
+        include_audio: bool = True,
+        audio_track: Optional[str] = None,
+        write_subs: bool = False,
+        sub_langs: Optional[str] = None,
+    ) -> str:
+        """Downloads video (and highest-quality audio by default) via pure-JS `ytdlm video`."""
+        cmd = self._build_cmd(
+            "video",
+            "-Q",
+            str(quality),
+            "--container",
+            str(container),
+            "-o",
+            output_path,
+            "-q",
+        )
+        if not include_audio:
+            cmd.append("--no-audio")
+        if audio_track:
+            cmd.extend(["--audio-track", str(audio_track)])
+        if write_subs:
+            cmd.append("--write-subs")
+        if sub_langs:
+            cmd.extend(["--sub-langs", str(sub_langs)])
+        if self.force_guest:
+            cmd.append("--guest")
+        cmd.extend(["--", url_or_query])
+        subprocess.check_call(cmd)
+        return output_path

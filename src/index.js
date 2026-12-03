@@ -7,6 +7,9 @@ const {
 } = require('./sabr-stream');
 const {
   extractVideoId,
+  extractPlaylistId,
+  parseDurationText,
+  parseChapters,
   sanitizeFilename,
   getGuestVisitorData,
   loadStoredAuth,
@@ -15,7 +18,9 @@ const {
   pollTvDeviceToken,
   getValidTvAccessToken,
   searchVideos,
+  getPlaylist,
   resolveSabrContext,
+  resolveMediaFormats,
   clearContextCache,
 } = require('./innertube');
 const { decipherSabrUrl, getPlayerContext, clearDecipherCache } = require('./decipher');
@@ -34,9 +39,38 @@ const {
   buildFormatIdMsg,
   buildClientInfoMsg,
   buildAbrRequestBytes,
+  buildTrackAbrRequestBytes,
   isAllowedSabrRedirectUrl,
   demuxUmp,
+  demuxUmpTrack,
 } = require('./protobuf');
+const {
+  parseWebmContainer,
+  remuxWebmOpusToOggOpus,
+  muxWebmVideoAudio,
+  muxFmp4VideoAudio,
+  finalizeWebmSingleTrack,
+} = require('./muxer');
+const {
+  downloadVideo,
+  listFormats,
+  formatFormatsTable,
+  getSubtitles,
+  downloadSubtitles,
+  downloadThumbnail,
+  downloadPlaylist,
+  pickVideoFormat,
+  pickAudioFormat,
+  parseFormatExpression,
+  renderOutputTemplate,
+  parsePlaylistItems,
+  loadDownloadArchive,
+  appendDownloadArchive,
+  formatJson3ToSrt,
+  formatJson3ToVtt,
+  buildQualityOptions,
+  buildAudioTrackOptions,
+} = require('./video-downloader');
 
 /**
  * High-level helper to get clean track metadata + SABR stream info.
@@ -86,6 +120,38 @@ class Ytdlm {
     return downloadSabrAudio(videoIdOrQuery, outputPath, { ...this.defaultOptions, ...options });
   }
 
+  downloadVideo(videoIdOrQuery, outputPath = null, options = {}) {
+    return downloadVideo(videoIdOrQuery, outputPath, { ...this.defaultOptions, ...options });
+  }
+
+  listFormats(videoIdOrQuery, options = {}) {
+    return listFormats(videoIdOrQuery, { ...this.defaultOptions, ...options });
+  }
+
+  getPlaylist(playlistIdOrUrl, limit = 100) {
+    return getPlaylist(playlistIdOrUrl, limit);
+  }
+
+  downloadPlaylist(playlistIdOrUrl, outputDirOrTemplate = '.', options = {}) {
+    return downloadPlaylist(
+      playlistIdOrUrl,
+      outputDirOrTemplate,
+      { ...this.defaultOptions, ...options }
+    );
+  }
+
+  getSubtitles(videoIdOrQuery, options = {}) {
+    return getSubtitles(videoIdOrQuery, { ...this.defaultOptions, ...options });
+  }
+
+  downloadSubtitles(videoIdOrQuery, outputBasePath, options = {}) {
+    return downloadSubtitles(
+      videoIdOrQuery,
+      outputBasePath,
+      { ...this.defaultOptions, ...options }
+    );
+  }
+
   getInfo(videoIdOrQuery, options = {}) {
     return getInfo(videoIdOrQuery, { ...this.defaultOptions, ...options });
   }
@@ -120,6 +186,29 @@ module.exports = {
   createContinuousAudioStream,
   downloadAudio: downloadSabrAudio,
   downloadSabrAudio,
+  downloadVideo,
+  listFormats,
+  formatFormatsTable,
+  resolveMediaFormats,
+  getPlaylist,
+  downloadPlaylist,
+  getSubtitles,
+  downloadSubtitles,
+  downloadThumbnail,
+  pickVideoFormat,
+  pickAudioFormat,
+  parseFormatExpression,
+  renderOutputTemplate,
+  parsePlaylistItems,
+  loadDownloadArchive,
+  appendDownloadArchive,
+  formatJson3ToSrt,
+  formatJson3ToVtt,
+  buildQualityOptions,
+  buildAudioTrackOptions,
+  parseDurationText,
+  parseChapters,
+  extractPlaylistId,
   getInfo,
   resolveSabrContext,
   clearContextCache,
@@ -150,12 +239,21 @@ module.exports = {
     buildSeekableWebmFile,
     WebmClusterAssembler,
   },
+  muxer: {
+    parseWebmContainer,
+    remuxWebmOpusToOggOpus,
+    muxWebmVideoAudio,
+    muxFmp4VideoAudio,
+    finalizeWebmSingleTrack,
+  },
   protobuf: {
     buildFormatIdMsg,
     buildClientInfoMsg,
     buildAbrRequestBytes,
+    buildTrackAbrRequestBytes,
     isAllowedSabrRedirectUrl,
     demuxUmp,
+    demuxUmpTrack,
   },
   decipher: {
     decipherSabrUrl,

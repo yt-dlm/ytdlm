@@ -202,6 +202,76 @@ impl YtdlmClient {
         cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
     }
 
+    /// Lists available video and audio formats via `ytdlm formats -j -q [--guest] -- <url>`.
+    pub async fn list_formats_json(&self, url_or_query: &str) -> io::Result<serde_json::Value> {
+        let mut cmd = self.base_command();
+        cmd.args(["formats", "-j", "-q"]);
+        if self.force_guest {
+            cmd.arg("--guest");
+        }
+        cmd.args(["--", url_or_query]);
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let err_str = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ytdlm formats failed: {}", err_str),
+            ));
+        }
+
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Downloads video (and audio by default) via `ytdlm video -Q <quality> -o <output_path> -q [--no-audio] [--guest] -- <url>`.
+    pub async fn download_video(
+        &self,
+        url_or_query: &str,
+        output_path: &str,
+        quality: &str,
+        include_audio: bool,
+    ) -> io::Result<()> {
+        let resolved_quality = if quality.trim().is_empty() {
+            "highest"
+        } else {
+            quality
+        };
+        let resolved_output = if output_path.trim().is_empty() {
+            "."
+        } else {
+            output_path
+        };
+
+        let mut cmd = self.base_command();
+        cmd.args([
+            "video",
+            "-Q",
+            resolved_quality,
+            "-o",
+            resolved_output,
+            "-q",
+        ]);
+        if !include_audio {
+            cmd.arg("--no-audio");
+        }
+        if self.force_guest {
+            cmd.arg("--guest");
+        }
+        cmd.args(["--", url_or_query]);
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let err_str = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ytdlm video failed: {}", err_str),
+            ));
+        }
+
+        Ok(())
+    }
+
     fn base_command(&self) -> Command {
         if self.binary_path.ends_with(".js") {
             let mut c = Command::new("node");

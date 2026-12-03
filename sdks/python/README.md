@@ -40,4 +40,4 @@ voice_client.play(source)
 
 ## License
 
-[MIT License](https://github.com/yt-dlm/ytdlm/blob/main/LICENSE) — See also [Legal Disclaimer](https://github.com/yt-dlm/ytdlm/blob/main/DISCLAIMER.md).
+[The Unlicense](https://github.com/yt-dlm/ytdlm/blob/main/LICENSE) ([unlicense.org](https://unlicense.org/)) — See also [Legal Disclaimer](https://github.com/yt-dlm/ytdlm/blob/main/DISCLAIMER.md).

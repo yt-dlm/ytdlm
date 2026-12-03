@@ -50,4 +50,4 @@ To protect the project and all contributors from DMCA notices or copyright claim
 
 ## 4. Contributor License & Protection
 
-By submitting a contribution to `ytdlm`, you agree that your contribution is licensed under the project's **[MIT License](./LICENSE)** and covered by the **[Legal Disclaimer & Contributor Protection](./DISCLAIMER.md)**, which disclaims all warranties and liabilities to the fullest extent permitted by law.
+By submitting a contribution to `ytdlm`, you agree that your contribution is released into the public domain under **[The Unlicense](./LICENSE)** (<https://unlicense.org/>) and covered by the **[Legal Disclaimer & Contributor Protection](./DISCLAIMER.md)**, which disclaims all warranties and liabilities to the fullest extent permitted by law.
