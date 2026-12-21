@@ -1,9 +1,12 @@
 'use strict';
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
+const { Readable } = require('stream');
 const vm = require('vm');
 const { createIsolatedVmContext } = require('../src/decipher');
 const {
@@ -23,10 +26,14 @@ const {
   isAllowedYouTubeApiUrl,
   isAllowedThumbnailHost,
 } = require('../src/http-safe');
+const { parseIsoBoxes, createSpliceState } = require('../src/watchlive');
 const { parseArgs } = require('../bin/ytdlm');
 const {
   streamAudio,
+  streamQueue,
   getInfo,
+  searchVideos,
+  getRelatedVideos,
   resolveSabrContext,
   clearContextCache,
   clearDecipherCache,
@@ -48,6 +55,26 @@ const {
   parsePlaylistItems,
   formatJson3ToSrt,
   formatJson3ToVtt,
+  ProfileStore,
+  SqliteAdapter,
+  EncryptedFileAdapter,
+  ProfileStoreError,
+  PROFILE_ERROR_CODES,
+  isSqliteAvailable,
+  SmoothStreamPacer,
+  createSmoothStream,
+  pipeSmooth,
+  AudioQueue,
+  QueueManager,
+  createAudioQueue,
+  createQueueManager,
+  watchLive,
+  watchlive,
+  resolveLiveContext,
+  parseLiveFmp4Segment,
+  PlayabilityError,
+  PLAYABILITY_CODES,
+  classifyPlayability,
   muxer,
   protobuf,
   webm,
@@ -59,7 +86,7 @@ process.on('unhandledRejection', reason => {
 });
 
 async function runOfflineUnitTests() {
-  console.log('=== [0/3] Running Deterministic Offline Engine Tests (Protobuf / UMP / WebM / Speed / Security) ===');
+  console.log('=== [0/5] Running Deterministic Offline Engine Tests (Protobuf / UMP / WebM / ProfileStore / Smooth / Queue / WatchLive / Security) ===');
   const fmtMsg = protobuf.buildFormatIdMsg(251, '1700000000000000');
   assert(fmtMsg && fmtMsg.length > 4, 'Expected valid FormatId protobuf bytes');
 
@@ -115,6 +142,7 @@ async function runOfflineUnitTests() {
       if (!file.endsWith('.js') && !file.endsWith('.mjs')) continue;
       const content = fs.readFileSync(path.join(dirPath, file), 'utf8');
       assert(!content.includes('child_process'), `${dir}/${file} must not reference child_process`);
+      assert(!content.includes('AbortSignal.any'), `${dir}/${file} must not reference AbortSignal.any (Node 18 compat)`);
       const lines = content.split('\n');
       lines.forEach((line, idx) => {
         const matches = line.match(/(['"`])(?:(?=(\\?))\2.)*?\1/g);
@@ -229,6 +257,8 @@ async function runOfflineUnitTests() {
 
     const postRes = await fetch(`${defaultSrv.url}/info?v=aqz-KE-bpKQ`, { method: 'POST' });
     assert.strictEqual(postRes.status, 405);
+    const delRes = await fetch(`${defaultSrv.url}/profiles/prof1`, { method: 'DELETE' });
+    assert.strictEqual(delRes.status, 405);
 
     const manyTracks = Array.from({ length: 51 }, (_, i) => `vid${i}`).join(',');
     const capRes = await fetch(`${defaultSrv.url}/stream?v=${encodeURIComponent(manyTracks)}`);
@@ -245,13 +275,24 @@ async function runOfflineUnitTests() {
     assert(!maskedErrBody.includes('Invalid playlist'), '500 response must mask raw error details');
     assert(!maskedErrBody.includes('src/') && !maskedErrBody.includes('src\\') && !maskedErrBody.includes('at '));
 
-    // Failed /stream must not trigger UnhandledPromiseRejection or crash server
+    // Failed /stream must return structured PlayabilityError (422) or masked 500 and never trigger UnhandledPromiseRejection
     const failedStreamRes = await fetch(`${defaultSrv.url}/stream?v=00000000000&guest=1`, {
       signal: AbortSignal.timeout(10000),
     });
-    assert.strictEqual(failedStreamRes.status, 500);
     const failedStreamBody = await failedStreamRes.text();
-    assert.deepStrictEqual(JSON.parse(failedStreamBody), { error: 'Internal Server Error' });
+    const failedStreamJson = JSON.parse(failedStreamBody);
+    assert(
+      failedStreamRes.status === 422 || failedStreamRes.status === 500,
+      `Expected 422 or 500 for unavailable /stream, got ${failedStreamRes.status}: ${failedStreamBody}`
+    );
+    if (failedStreamRes.status === 422) {
+      assert.strictEqual(failedStreamJson.code, PLAYABILITY_CODES.UNAVAILABLE);
+      assert.strictEqual(failedStreamJson.skipRecommended, true);
+      assert.strictEqual(failedStreamJson.requiresLogin, false);
+    } else {
+      assert.deepStrictEqual(failedStreamJson, { error: 'Internal Server Error' });
+    }
+    assert(!failedStreamBody.includes('src/') && !failedStreamBody.includes('src\\') && !failedStreamBody.includes('at '));
     await new Promise(r => setImmediate(r));
     assert.strictEqual(unhandledRejections.length, 0, 'Failed /stream must not emit unhandledRejection');
     const healthAfterStreamFail = await fetch(`${defaultSrv.url}/health`);
@@ -733,10 +774,582 @@ async function runOfflineUnitTests() {
   assert.strictEqual(pCompatDlAudio.formatExpr, '251');
   assert.deepStrictEqual(pCompatDlAudio.positional, ['aqz-KE-bpKQ']);
 
+  // CLI parseArgs: watchlive, profile, map, queue commands & new flags
+  const pWatchLive = parseArgs(['watchlive', '--smooth', '--profile', 'prof_1', '--user', 'u_1', '--', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pWatchLive.command, 'watchlive');
+  assert.strictEqual(pWatchLive.smooth, true);
+  assert.strictEqual(pWatchLive.profile, 'prof_1');
+  assert.strictEqual(pWatchLive.user, 'u_1');
+  assert.deepStrictEqual(pWatchLive.positional, ['aqz-KE-bpKQ']);
+
+  const pProfList = parseArgs(['profile', 'list', '-j']);
+  assert.strictEqual(pProfList.command, 'profile');
+  assert.strictEqual(pProfList.json, true);
+  assert.deepStrictEqual(pProfList.positional, ['list']);
+
+  const pProfDelOwn = parseArgs(['profile', 'delete', '--owner', 'user_a', '--', 'prof_a']);
+  assert.strictEqual(pProfDelOwn.command, 'profile');
+  assert.strictEqual(pProfDelOwn.owner, 'user_a');
+  assert.deepStrictEqual(pProfDelOwn.positional, ['delete', 'prof_a']);
+
+  const pMapSet = parseArgs(['map', 'set', 'user_a', 'prof_a']);
+  assert.strictEqual(pMapSet.command, 'map');
+  assert.deepStrictEqual(pMapSet.positional, ['set', 'user_a', 'prof_a']);
+
+  const pMapLock = parseArgs(['map', 'lock', 'user_a', 'prof_a']);
+  assert.strictEqual(pMapLock.command, 'map');
+  assert.deepStrictEqual(pMapLock.positional, ['lock', 'user_a', 'prof_a']);
+
+  const pQueueRel = parseArgs(['queue', 'related', '-n', '10', '--no-personalized', 'aqz-KE-bpKQ']);
+  assert.strictEqual(pQueueRel.command, 'queue');
+  assert.strictEqual(pQueueRel.limit, 10);
+  assert.strictEqual(pQueueRel.personalized, false);
+  assert.deepStrictEqual(pQueueRel.positional, ['related', 'aqz-KE-bpKQ']);
+
+  const pQueueStream = parseArgs([
+    'queue', 'stream', '--smooth', '--max-size', '10', '--no-personalized', '--no-auto-queue', 'aqz-KE-bpKQ',
+  ]);
+  assert.strictEqual(pQueueStream.command, 'queue');
+  assert.strictEqual(pQueueStream.smooth, true);
+  assert.strictEqual(pQueueStream.maxSize, 10);
+  assert.strictEqual(pQueueStream.personalized, false);
+  assert.strictEqual(pQueueStream.autoQueue, false);
+  assert.deepStrictEqual(pQueueStream.positional, ['stream', 'aqz-KE-bpKQ']);
+
+  // ── ProfileStore offline crypto, RBAC/IDOR, locks & key-rotation tests ──
+  const backendsToTest = ['file'];
+  if (isSqliteAvailable()) backendsToTest.push('sqlite');
+
+  for (const backend of backendsToTest) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `ytdlm-ps-${backend}-`));
+    let store = null;
+    let reopened = null;
+    let wrongKeyStore = null;
+    try {
+      const key1 = 'initial-master-key-1234567890';
+      const key2 = 'rotated-master-key-0987654321';
+      store = new ProfileStore({ configDir: tmpDir, backend, masterKey: key1 });
+      assert.strictEqual(store.backend, backend);
+
+      const secretAccess = `ya29.super-secret-access-${backend}-token`;
+      const secretRefresh = `1//super-secret-refresh-${backend}-token`;
+      const pAlice = await store.createProfileFromTokens({
+        profileId: 'prof_alice',
+        label: 'Alice HQ',
+        ownerUserId: 'user_alice',
+        tokens: {
+          access_token: secretAccess,
+          refresh_token: secretRefresh,
+          expires_at: Date.now() + 3600 * 1000,
+        },
+      });
+      assert.strictEqual(pAlice.id, 'prof_alice');
+      assert.strictEqual(pAlice.ownerUserId, 'user_alice');
+      assert.strictEqual(pAlice.access_token, undefined);
+      assert.strictEqual(pAlice.refresh_token, undefined);
+      assert.strictEqual(pAlice.enc_tokens, undefined);
+
+      // Verify tokens are encrypted at rest and never stored in plaintext on disk
+      const rawDisk = fs.readFileSync(store.dbPath);
+      assert(!rawDisk.includes(Buffer.from(secretAccess)), `${backend}: plaintext access_token leaked on disk`);
+      assert(!rawDisk.includes(Buffer.from(secretRefresh)), `${backend}: plaintext refresh_token leaked on disk`);
+
+      // Verify listProfiles & getProfile never expose raw tokens
+      const listed = await store.listProfiles();
+      assert.strictEqual(listed.length, 1);
+      assert(!JSON.stringify(listed).includes(secretAccess));
+      assert(!JSON.stringify(listed).includes(secretRefresh));
+      const fetchedMeta = await store.getProfile('prof_alice');
+      assert.strictEqual(fetchedMeta.id, 'prof_alice');
+      assert(!JSON.stringify(fetchedMeta).includes(secretAccess));
+
+      // Verify AES-256-GCM AAD binding & tamper rejection
+      const encA = store.encryptSecret({ access_token: 'tok-a' }, 'prof_a');
+      const encA2 = store.encryptSecret({ access_token: 'tok-a' }, 'prof_a');
+      assert.notStrictEqual(encA.iv, encA2.iv, 'GCM IV must be unique per encryption');
+      assert.throws(
+        () => store.decryptSecret(encA, 'prof_b'),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.DECRYPTION_FAILED
+      );
+      const tampered = { ...encA, ct: Buffer.from('tampered-ciphertext').toString('base64') };
+      assert.throws(
+        () => store.decryptSecret(tampered, 'prof_a'),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.DECRYPTION_FAILED
+      );
+
+      // Verify prototype-pollution / reserved IDs rejected
+      for (const badId of ['__proto__', 'constructor', 'prototype', 'toString', '../evil']) {
+        await assert.rejects(
+          () => store.getProfile(badId),
+          err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.INVALID_PROFILE_ID
+        );
+        await assert.rejects(
+          () => store.mapUserToProfile(badId, 'prof_alice'),
+          err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.INVALID_USER_ID
+        );
+      }
+
+      // N:1 mapping on shared profile + cascade delete
+      await store.createProfileFromTokens({
+        profileId: 'prof_shared',
+        label: 'Shared Team',
+        ownerUserId: null,
+        tokens: { access_token: 'ya29.shared-tok', expires_at: Date.now() + 3600 * 1000 },
+      });
+      await store.mapUserToProfile('user_bob', 'prof_shared');
+      await store.mapUserToProfile('user_carol', 'prof_shared');
+      const sharedMeta = await store.getProfile('prof_shared');
+      assert.strictEqual(sharedMeta.mappedUsersCount, 2);
+
+      // IDOR protection: user_bob cannot delete prof_alice or shared profile
+      await assert.rejects(
+        () => store.deleteOwnProfile('user_bob', 'prof_alice', { revokeRemote: false }),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.FORBIDDEN_PROFILE_ACCESS
+      );
+      await assert.rejects(
+        () => store.deleteOwnProfile('user_bob', 'prof_shared', { revokeRemote: false }),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.FORBIDDEN_PROFILE_ACCESS
+      );
+      await assert.rejects(
+        () => store.deleteOwnProfile('user_bob', null, { revokeRemote: false }),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.FORBIDDEN_PROFILE_ACCESS
+      );
+
+      // Cascade unmap on admin deleteProfile
+      const delShared = await store.deleteProfile('prof_shared', { revokeRemote: false });
+      assert.strictEqual(delShared.deleted, true);
+      assert(delShared.unmappedUsers.includes('user_bob') && delShared.unmappedUsers.includes('user_carol'));
+      assert.strictEqual(await store.getUserProfile('user_bob'), null);
+      assert.strictEqual(await store.getUserProfile('user_carol'), null);
+
+      // Locks & singleProfilePerUser enforcement
+      await store.createProfileFromTokens({
+        profileId: 'prof_extra',
+        label: 'Extra',
+        ownerUserId: null,
+        tokens: { access_token: 'ya29.extra-tok', expires_at: Date.now() + 3600 * 1000 },
+      });
+      await store.lockUserProfile('user_alice', 'prof_alice');
+      await assert.rejects(
+        () => store.mapUserToProfile('user_alice', 'prof_extra'),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.USER_MAPPING_LOCKED
+      );
+      await assert.rejects(
+        () => store.unmapUser('user_alice'),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.USER_MAPPING_LOCKED
+      );
+      await store.unlockUserProfile('user_alice');
+      await store.mapUserToProfile('user_alice', 'prof_extra');
+      await store.mapUserToProfile('user_alice', 'prof_alice');
+
+      await store.setSingleProfileMode(true);
+      assert.strictEqual(await store.getSingleProfileMode(), true);
+      await assert.rejects(
+        () => store.createProfileFromTokens({
+          profileId: 'prof_alice_2',
+          ownerUserId: 'user_alice',
+          tokens: { access_token: 'ya29.second', expires_at: Date.now() + 3600 * 1000 },
+        }),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.PROFILE_LIMIT_LOCKED
+      );
+      await assert.rejects(
+        () => store.mapUserToProfile('user_alice', 'prof_extra'),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.USER_MAPPING_LOCKED
+      );
+
+      // Master key rotation + reopen verification
+      const rot = await store.rotateMasterKey(key2);
+      assert.strictEqual(rot.rotated, true);
+      assert.strictEqual(rot.profilesReencrypted, 2);
+      const tokAfterRot = await store.getValidAccessTokenForProfile('prof_alice');
+      assert.strictEqual(tokAfterRot.accessToken, secretAccess);
+      store.close();
+      store = null;
+
+      wrongKeyStore = new ProfileStore({ configDir: tmpDir, backend, masterKey: key1 });
+      await assert.rejects(
+        () => wrongKeyStore.getValidAccessTokenForProfile('prof_alice'),
+        err => err instanceof ProfileStoreError && err.code === PROFILE_ERROR_CODES.DECRYPTION_FAILED
+      );
+      wrongKeyStore.close();
+      wrongKeyStore = null;
+
+      reopened = new ProfileStore({ configDir: tmpDir, backend, masterKey: key2 });
+      const tokReopened = await reopened.getValidAccessTokenForProfile('prof_alice');
+      assert.strictEqual(tokReopened.accessToken, secretAccess);
+
+      // Own-profile self-delete clears lock & mapping
+      await reopened.lockUserProfile('user_alice', 'prof_alice');
+      const selfDel = await reopened.deleteOwnProfile('user_alice', null, { revokeRemote: false });
+      assert.strictEqual(selfDel.deleted, true);
+      assert.strictEqual(selfDel.profileId, 'prof_alice');
+      assert.strictEqual(await reopened.getProfile('prof_alice'), null);
+      assert.strictEqual(await reopened.getUserProfile('user_alice'), null);
+      reopened.close();
+      reopened = null;
+    } finally {
+      if (store) store.close();
+      if (reopened) reopened.close();
+      if (wrongKeyStore) wrongKeyStore.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // ── SmoothStreamPacer & pipeSmooth offline tests ──
+  const smoothPayload = crypto.randomBytes(40000);
+  const pacer = createSmoothStream({
+    bytesPerSecond: 400000,
+    intervalMs: 10,
+    prebufferBytes: 4096,
+    maxBufferBytes: 32768,
+  });
+  const pacedChunks = [];
+  await new Promise((resolve, reject) => {
+    pacer.on('data', c => pacedChunks.push(c));
+    pacer.on('error', reject);
+    pacer.on('end', resolve);
+    pacer.end(smoothPayload);
+  });
+  const pacedOut = Buffer.concat(pacedChunks);
+  assert.strictEqual(Buffer.compare(pacedOut, smoothPayload), 0, 'SmoothStreamPacer must preserve exact bytes');
+  assert(pacer.getStats().packetsEmitted > 1, 'Expected multiple paced packets');
+  assert.strictEqual(pacer._timer, null, 'Pacer must leave zero timers after end');
+
+  // Backpressure maxBufferBytes + setBitrate + pipeSmooth + destroy cleanup
+  const bpPacer = new SmoothStreamPacer({
+    bitrate: 128000,
+    intervalMs: 10,
+    prebufferBytes: 0,
+    maxBufferBytes: 16384,
+  });
+  bpPacer.setBitrate(256000, 1.5);
+  assert.strictEqual(bpPacer.bitrate, 256000);
+  assert.strictEqual(bpPacer.speed, 1.5);
+  assert(bpPacer.bytesPerSecond > 40000);
+  bpPacer.pause();
+  bpPacer.write(Buffer.alloc(20000, 0x55));
+  assert(bpPacer._pendingTransformCb !== null, 'Expected upstream backpressure above maxBufferBytes');
+  bpPacer.destroy();
+  assert.strictEqual(bpPacer._timer, null, 'destroy() must clear active timer');
+  assert.strictEqual(bpPacer._bufferedBytes, 0, 'destroy() must clear internal buffer');
+
+  let sourceDestroyed = false;
+  const mockSrc = new Readable({
+    read() {},
+    destroy(err, cb) {
+      sourceDestroyed = true;
+      cb(err);
+    },
+  });
+  mockSrc.getInfo = async () => ({ videoId: 'aqz-KE-bpKQ', bitrate: 256000 });
+  const wrappedSmooth = pipeSmooth(mockSrc, { intervalMs: 10, prebufferBytes: 0 });
+  let forwardedInfo = null;
+  wrappedSmooth.on('info', info => {
+    forwardedInfo = info;
+  });
+  mockSrc.emit('info', { videoId: 'aqz-KE-bpKQ', bitrate: 256000 });
+  assert.strictEqual(forwardedInfo?.videoId, 'aqz-KE-bpKQ');
+  assert.strictEqual(wrappedSmooth.bitrate, 256000, 'pipeSmooth must auto-retune bitrate on info');
+  assert.strictEqual((await wrappedSmooth.getInfo()).videoId, 'aqz-KE-bpKQ');
+  wrappedSmooth.destroy();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(wrappedSmooth._timer, null);
+  assert.strictEqual(sourceDestroyed, true, 'pipeSmooth destroy() must tear down source stream');
+
+  // ── AudioQueue & QueueManager offline tests ──
+  const unlimitedQ = createAudioQueue({ maxSize: 0, autoQueue: false });
+  const batchIds = Array.from({ length: 25 }, (_, i) => `vid${String(i).padStart(8, '0')}`);
+  unlimitedQ.enqueue(batchIds);
+  assert.strictEqual(unlimitedQ.size, 25);
+
+  const evictedEvents = [];
+  const fifoQ = new AudioQueue({ maxSize: 3, autoQueue: false });
+  fifoQ.on('evicted', track => evictedEvents.push(track.videoId));
+  fifoQ.enqueue(['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc', 'ddddddddddd', 'eeeeeeeeeee']);
+  assert.strictEqual(fifoQ.size, 3);
+  assert.deepStrictEqual(evictedEvents, ['aaaaaaaaaaa', 'bbbbbbbbbbb']);
+  assert.deepStrictEqual(fifoQ.getItems().map(t => t.videoId), ['ccccccccccc', 'ddddddddddd', 'eeeeeeeeeee']);
+  fifoQ.enqueueNext('fffffffffff');
+  assert.deepStrictEqual(fifoQ.getItems().map(t => t.videoId), ['fffffffffff', 'ccccccccccc', 'ddddddddddd']);
+  assert.strictEqual(evictedEvents[2], 'eeeeeeeeeee');
+
+  // autoQueue: false never calls getRelatedVideos
+  let relatedCalls = 0;
+  const manualQ = new AudioQueue({
+    autoQueue: false,
+    tracks: ['aqz-KE-bpKQ'],
+    getRelatedVideos: async () => {
+      relatedCalls++;
+      return { items: [] };
+    },
+  });
+  assert.strictEqual((await manualQ.next()).videoId, 'aqz-KE-bpKQ');
+  assert.strictEqual(await manualQ.next(), null);
+  assert.strictEqual(relatedCalls, 0);
+
+  // Dynamic setPersonalized(true/false) + maxHistory ring cap + snapshot/restore
+  const seenPersonalizedArgs = [];
+  const persQ = new AudioQueue({
+    autoQueue: true,
+    profileId: 'prof_hq',
+    personalized: false,
+    maxHistory: 10,
+    getRelatedVideos: async (seed, opts) => {
+      seenPersonalizedArgs.push({ personalized: opts.personalized, profileId: opts.profileId });
+      return {
+        seedVideoId: seed,
+        personalized: opts.personalized,
+        items: [{ videoId: 'jNQXAC9IVRw', title: 'Related 1', durationSec: 120 }],
+      };
+    },
+  });
+  assert.strictEqual(persQ.isPersonalized(), false);
+  await persQ.refill('aqz-KE-bpKQ');
+  persQ.setPersonalized(true);
+  assert.strictEqual(persQ.isPersonalized(), true);
+  persQ.clear();
+  await persQ.refill('aqz-KE-bpKQ');
+  assert.deepStrictEqual(seenPersonalizedArgs, [
+    { personalized: false, profileId: 'prof_hq' },
+    { personalized: true, profileId: 'prof_hq' },
+  ]);
+
+  const histQ = new AudioQueue({ autoQueue: false, maxHistory: 10 });
+  for (let i = 0; i < 15; i++) {
+    histQ.enqueue(`hist${String(i).padStart(7, '0')}`);
+    await histQ.next();
+  }
+  assert.strictEqual(histQ.getHistory().length, 10, 'History must be capped at maxHistory');
+  assert.strictEqual(histQ.getHistory()[0], 'hist0000005');
+
+  const snap = fifoQ.snapshot();
+  const restoredQ = new AudioQueue();
+  restoredQ.restore(snap);
+  assert.deepStrictEqual(restoredQ.getItems().map(t => t.videoId), fifoQ.getItems().map(t => t.videoId));
+  assert.throws(() => restoredQ.restore({ version: 99, items: [] }), /Unsupported/);
+  assert.strictEqual(restoredQ.size, 3, 'Failed restore must be atomic and keep prior state');
+
+  const qm = createQueueManager({ idleTtlMs: 60000, reapIntervalMs: 50 });
+  assert.strictEqual(qm._reapTimer, null, 'QueueManager must not start timer when empty');
+  const mq1 = qm.getOrCreate('session-1', { autoQueue: false });
+  assert(qm.has('session-1') && qm.size === 1 && qm._reapTimer !== null);
+  mq1.enqueue('aqz-KE-bpKQ');
+  assert.strictEqual(qm.list().length, 1);
+  assert.strictEqual(qm.delete('session-1'), true);
+  assert.strictEqual(qm._reapTimer, null, 'QueueManager must stop reaper when empty');
+  qm.create('session-2');
+  qm.close();
+  assert.strictEqual(qm._reapTimer, null, 'QueueManager close() must stop reaper');
+  assert.strictEqual(qm.size, 0);
+
+  // ── PlayabilityError & classifyPlayability offline tests ──
+  assert.strictEqual(classifyPlayability({ status: 'OK' }, 'aqz-KE-bpKQ'), null);
+  const playCases = [
+    [{ status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm your age' }, PLAYABILITY_CODES.AGE_RESTRICTED_LOGIN_REQUIRED, true],
+    [{ status: 'UNPLAYABLE', reason: 'Join this channel to get access to members-only content' }, PLAYABILITY_CODES.MEMBERS_ONLY, true],
+    [{ status: 'LOGIN_REQUIRED', reason: 'This is a private video' }, PLAYABILITY_CODES.PRIVATE_VIDEO, true],
+    [{ status: 'UNPLAYABLE', reason: 'Video is not available in your country' }, PLAYABILITY_CODES.REGION_BLOCKED, false],
+    [{ status: 'ERROR', reason: 'Video unavailable' }, PLAYABILITY_CODES.UNAVAILABLE, false],
+    [{ status: 'LIVE_STREAM_OFFLINE', reason: 'Live event will begin in 2 hours' }, PLAYABILITY_CODES.LIVE_OFFLINE, false],
+    [{ status: 'LOGIN_REQUIRED', reason: 'Sign in to continue' }, PLAYABILITY_CODES.LOGIN_REQUIRED, true],
+  ];
+  for (const [ps, expectedCode, expectedLogin] of playCases) {
+    const cls = classifyPlayability(ps, 'test0000001');
+    assert.strictEqual(cls.code, expectedCode);
+    assert.strictEqual(cls.requiresLogin, expectedLogin);
+    assert.strictEqual(cls.skipRecommended, true);
+    const pErr = new PlayabilityError(cls);
+    assert(pErr instanceof Error && pErr instanceof PlayabilityError);
+    assert.strictEqual(pErr.code, expectedCode);
+  }
+
+  // ── parseLiveFmp4Segment offline splicer tests (v0 & v1 tfdt, mfhd seq, header stripping) ──
+  const buildLiveSeg = ({ includeInit, seq, tfdtVer, tfdtVal, includeJunk }) => {
+    const mfhdPayload = new Uint8Array(8);
+    new DataView(mfhdPayload.buffer).setUint32(4, seq, false);
+    let tfdtPayload;
+    if (tfdtVer === 1) {
+      tfdtPayload = new Uint8Array(12);
+      tfdtPayload[0] = 1;
+      const dv = new DataView(tfdtPayload.buffer);
+      dv.setUint32(4, Number((tfdtVal >> 32n) & 0xffffffffn), false);
+      dv.setUint32(8, Number(tfdtVal & 0xffffffffn), false);
+    } else {
+      tfdtPayload = new Uint8Array(8);
+      new DataView(tfdtPayload.buffer).setUint32(4, Number(tfdtVal), false);
+    }
+    const parts = [];
+    if (includeJunk) parts.push(makeIsoTestBox('styp', new Uint8Array([1, 2, 3, 4])));
+    if (includeInit) {
+      parts.push(makeIsoTestBox('ftyp', new Uint8Array([0x69, 0x73, 0x6f, 0x6d])));
+      parts.push(makeIsoTestBox('moov', makeIsoTestBox('mvhd', new Uint8Array(16))));
+    }
+    if (includeJunk) {
+      parts.push(makeIsoTestBox('sidx', new Uint8Array(8)));
+      parts.push(makeIsoTestBox('emsg', new Uint8Array(8)));
+    }
+    parts.push(
+      makeIsoTestBox('moof', pbConcatChunks([
+        makeIsoTestBox('mfhd', mfhdPayload),
+        makeIsoTestBox('traf', makeIsoTestBox('tfdt', tfdtPayload)),
+      ])),
+      makeIsoTestBox('mdat', new Uint8Array([0xde, 0xad, 0xbe, 0xef]))
+    );
+    return pbConcatChunks(parts);
+  };
+  const inspectMoof = bytes => {
+    const top = parseIsoBoxes(bytes);
+    const moof = top.find(b => b.type === 'moof');
+    assert(moof, 'Expected moof box');
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const kids = parseIsoBoxes(bytes, moof.dataStart, moof.dataEnd);
+    const mfhd = kids.find(b => b.type === 'mfhd');
+    const seq = dv.getUint32(mfhd.dataStart + 4, false);
+    const traf = kids.find(b => b.type === 'traf');
+    const tfdt = parseIsoBoxes(bytes, traf.dataStart, traf.dataEnd).find(b => b.type === 'tfdt');
+    const ver = bytes[tfdt.dataStart];
+    const dt = ver === 1
+      ? (BigInt(dv.getUint32(tfdt.dataStart + 4, false)) << 32n) | BigInt(dv.getUint32(tfdt.dataStart + 8, false))
+      : BigInt(dv.getUint32(tfdt.dataStart + 4, false));
+    return { types: top.map(b => b.type), seq, ver, dt };
+  };
+
+  // v1 (64-bit BigInt tfdt)
+  const spliceV1 = createSpliceState();
+  const outV1Seg0 = parseLiveFmp4Segment(
+    buildLiveSeg({ includeInit: true, seq: 9001, tfdtVer: 1, tfdtVal: 5000000000n, includeJunk: true }),
+    spliceV1
+  );
+  const mV1Seg0 = inspectMoof(outV1Seg0);
+  assert.deepStrictEqual(mV1Seg0.types, ['ftyp', 'moov', 'moof', 'mdat']);
+  assert.strictEqual(mV1Seg0.seq, 1);
+  assert.strictEqual(mV1Seg0.ver, 1);
+  assert.strictEqual(mV1Seg0.dt, 0n);
+
+  const outV1Seg1 = parseLiveFmp4Segment(
+    buildLiveSeg({ includeInit: true, seq: 9002, tfdtVer: 1, tfdtVal: 5000220500n, includeJunk: true }),
+    spliceV1
+  );
+  const mV1Seg1 = inspectMoof(outV1Seg1);
+  assert.deepStrictEqual(mV1Seg1.types, ['moof', 'mdat']);
+  assert.strictEqual(mV1Seg1.seq, 2);
+  assert.strictEqual(mV1Seg1.dt, 220500n);
+
+  // v0 (32-bit tfdt)
+  const spliceV0 = createSpliceState();
+  const outV0Seg0 = parseLiveFmp4Segment(
+    buildLiveSeg({ includeInit: true, seq: 100, tfdtVer: 0, tfdtVal: 882000n, includeJunk: false }),
+    spliceV0
+  );
+  const mV0Seg0 = inspectMoof(outV0Seg0);
+  assert.deepStrictEqual(mV0Seg0.types, ['ftyp', 'moov', 'moof', 'mdat']);
+  assert.strictEqual(mV0Seg0.seq, 1);
+  assert.strictEqual(mV0Seg0.ver, 0);
+  assert.strictEqual(mV0Seg0.dt, 0n);
+  const outV0Seg1 = parseLiveFmp4Segment(
+    buildLiveSeg({ includeInit: true, seq: 101, tfdtVer: 0, tfdtVal: 1102500n, includeJunk: false }),
+    spliceV0
+  );
+  const mV0Seg1 = inspectMoof(outV0Seg1);
+  assert.deepStrictEqual(mV0Seg1.types, ['moof', 'mdat']);
+  assert.strictEqual(mV0Seg1.seq, 2);
+  assert.strictEqual(mV0Seg1.dt, 220500n);
+
+  // ── HTTP Server fail-closed mutations, IDOR 403, queues & 413 body cap ──
+  await assert.rejects(
+    () => startServer({ port: 0, host: '127.0.0.1', allowMutations: true }),
+    /allowMutations requires apiKey/
+  );
+
+  const mutTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytdlm-srv-mut-'));
+  const mutStore = new ProfileStore({
+    configDir: mutTmpDir,
+    backend: 'file',
+    masterKey: 'server-test-master-key-1234',
+  });
+  let mutSrv = null;
+  try {
+    await mutStore.createProfileFromTokens({
+      profileId: 'prof_alice',
+      label: 'Alice',
+      ownerUserId: 'user_alice',
+      tokens: { access_token: 'ya29.http-secret-never-leak', expires_at: Date.now() + 3600 * 1000 },
+    });
+    mutSrv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      allowMutations: true,
+      apiKey: 'mut-secret-key',
+      profileStore: mutStore,
+    });
+    const mutHeaders = { 'X-API-Key': 'mut-secret-key', 'Content-Type': 'application/json' };
+
+    const profListRes = await fetch(`${mutSrv.url}/profiles`, { headers: { 'X-API-Key': 'mut-secret-key' } });
+    assert.strictEqual(profListRes.status, 200);
+    const profListText = await profListRes.text();
+    assert(!profListText.includes('ya29.http-secret-never-leak'), 'GET /profiles must never leak raw tokens');
+    const profListJson = JSON.parse(profListText);
+    assert.strictEqual(profListJson.profiles.length, 1);
+    assert.strictEqual(profListJson.profiles[0].id, 'prof_alice');
+
+    // IDOR check: user_bob deleting user_alice's profile -> 403 FORBIDDEN_PROFILE_ACCESS
+    const idorRes = await fetch(
+      `${mutSrv.url}/users/user_bob/profile?profileId=prof_alice&revokeRemote=0`,
+      { method: 'DELETE', headers: { 'X-API-Key': 'mut-secret-key' } }
+    );
+    assert.strictEqual(idorRes.status, 403);
+    const idorJson = await idorRes.json();
+    assert.strictEqual(idorJson.code, PROFILE_ERROR_CODES.FORBIDDEN_PROFILE_ACCESS);
+
+    // Queue lifecycle via HTTP
+    const qCreateRes = await fetch(`${mutSrv.url}/queues/room-1`, {
+      method: 'POST',
+      headers: mutHeaders,
+      body: JSON.stringify({ autoQueue: false, maxSize: 10, tracks: ['aqz-KE-bpKQ'] }),
+    });
+    assert.strictEqual(qCreateRes.status, 201);
+    const qEnqRes = await fetch(`${mutSrv.url}/queues/room-1/enqueue`, {
+      method: 'POST',
+      headers: mutHeaders,
+      body: JSON.stringify({ track: 'jNQXAC9IVRw', next: true }),
+    });
+    assert.strictEqual(qEnqRes.status, 200);
+    const qEnqJson = await qEnqRes.json();
+    assert.strictEqual(qEnqJson.size, 2);
+    assert.strictEqual(qEnqJson.state.nextTrack.videoId, 'jNQXAC9IVRw');
+
+    // Oversized JSON body (> 16 KB) -> 413 Payload Too Large
+    const bigBody = JSON.stringify({ tracks: ['a'.repeat(18000)] });
+    const bigRes = await fetch(`${mutSrv.url}/queues/room-1/enqueue`, {
+      method: 'POST',
+      headers: mutHeaders,
+      body: bigBody,
+    });
+    assert.strictEqual(bigRes.status, 413);
+
+    // Owner self-delete succeeds via HTTP
+    const selfDelRes = await fetch(
+      `${mutSrv.url}/users/user_alice/profile?profileId=prof_alice&revokeRemote=0`,
+      { method: 'DELETE', headers: { 'X-API-Key': 'mut-secret-key' } }
+    );
+    assert.strictEqual(selfDelRes.status, 200);
+    assert.strictEqual((await selfDelRes.json()).deleted, true);
+
+    const qDelRes = await fetch(`${mutSrv.url}/queues/room-1`, {
+      method: 'DELETE',
+      headers: { 'X-API-Key': 'mut-secret-key' },
+    });
+    assert.strictEqual(qDelRes.status, 200);
+  } finally {
+    if (mutSrv) await mutSrv.close();
+    mutStore.close();
+    fs.rmSync(mutTmpDir, { recursive: true, force: true });
+  }
+
   clearContextCache();
   clearDecipherCache();
 
-  console.log('Offline Protobuf, UMP, WebM, Muxer, Formats, Templates, CLI & Security unit tests OK.');
+  console.log('Offline Protobuf, UMP, WebM, Muxer, ProfileStore, Smooth, Queue, WatchLive, CLI & Security unit tests OK.');
 }
 
 async function runVerification() {
@@ -745,7 +1358,7 @@ async function runVerification() {
   // Creative Commons Attribution 3.0 benchmark: Blender Foundation - Big Buck Bunny
   const testVideoId = 'aqz-KE-bpKQ';
   try {
-    console.log('\n=== [1/3] Testing getInfo() (Guest TVHTML5 SABR 251) ===');
+    console.log('\n=== [1/5] Testing getInfo() (Guest TVHTML5 SABR 251) ===');
     const t0 = Date.now();
     const info = await getInfo(testVideoId, { itag: 251, guest: true, speed: '1,25' });
     console.log(`Resolved in ${Date.now() - t0}ms:`, {
@@ -775,7 +1388,7 @@ async function runVerification() {
     assert.strictEqual(ctx1.sabrUrl, ctx2.sabrUrl);
     console.log(`LRU context cache hit verified in ${cacheElapsed}ms.`);
 
-    console.log('\n=== [2/3] Testing streamAudio() Real-Time Live Pipe ===');
+    console.log('\n=== [2/5] Testing streamAudio() Real-Time Live Pipe (Raw + Smooth) ===');
     const streamStart = Date.now();
     const liveStream = streamAudio(testVideoId, { itag: 251, guest: true });
 
@@ -813,7 +1426,33 @@ async function runVerification() {
     assert.strictEqual(firstChunk[2], 0xdf);
     assert.strictEqual(firstChunk[3], 0xa3);
 
-    console.log('\n=== [3/3] Testing HTTP Server (/info & /stream with speed=1.50) ===');
+    // Also verify smooth: true real-time paced audio stream
+    const smoothStream = streamAudio(testVideoId, { itag: 251, guest: true, smooth: true });
+    let smoothFirst = null;
+    let smoothBytes = 0;
+    let smoothChunks = 0;
+    await new Promise((resolve, reject) => {
+      smoothStream.on('data', chunk => {
+        if (!smoothFirst) smoothFirst = chunk;
+        smoothBytes += chunk.length;
+        smoothChunks++;
+        if (smoothBytes >= 48 * 1024) {
+          smoothStream.destroy();
+          resolve();
+        }
+      });
+      smoothStream.on('error', reject);
+      smoothStream.on('close', resolve);
+      smoothStream.on('end', resolve);
+    });
+    assert(smoothFirst && smoothFirst.length >= 4 && smoothBytes >= 48 * 1024, 'Expected smooth stream WebM data');
+    assert.strictEqual(smoothFirst[0], 0x1a);
+    assert.strictEqual(smoothFirst[1], 0x45);
+    assert.strictEqual(smoothFirst[2], 0xdf);
+    assert.strictEqual(smoothFirst[3], 0xa3);
+    console.log(`streamAudio(smooth: true) OK: ${smoothChunks} chunks (${(smoothBytes / 1024).toFixed(1)} KB).`);
+
+    console.log('\n=== [3/5] Testing HTTP Server (/info & /stream with speed=1.50) ===');
     const srv = await startServer({ port: 0, host: '127.0.0.1' });
     const actualPort = srv.server.address().port;
     const baseUrl = `http://127.0.0.1:${actualPort}`;
@@ -824,7 +1463,7 @@ async function runVerification() {
       assert.strictEqual(healthResp.status, 200);
       const healthJson = await healthResp.json();
       assert.strictEqual(healthJson.ok, true);
-      assert.strictEqual(healthJson.version, '1.2.1');
+      assert.strictEqual(healthJson.version, '1.3.0');
 
       const infoResp = await fetch(`${baseUrl}/info?v=${testVideoId}&itag=251&guest=1&speed=1,50`);
       assert.strictEqual(infoResp.status, 200);
@@ -851,7 +1490,7 @@ async function runVerification() {
       await srv.close();
     }
 
-    console.log('\n=== [4/4] Testing Video, Muxer, Subtitles, Playlist & New HTTP Endpoints ===');
+    console.log('\n=== [4/5] Testing Video, Muxer, Subtitles, Playlist & HTTP Endpoints ===');
     const fmtInfo = await listFormats(testVideoId, { guest: true });
     assert(Array.isArray(fmtInfo.videoFormats) && fmtInfo.videoFormats.length > 0, 'Expected videoFormats');
     const topHeight = Math.max(...fmtInfo.videoFormats.map(f => Number(f.height) || 0));
@@ -918,6 +1557,134 @@ async function runVerification() {
       console.log(`HTTP /formats, /playlist (${plJson.items.length} items), /subtitles (${subText.length} chars) OK.`);
     } finally {
       await srv2.close();
+    }
+
+    console.log('\n=== [5/5] Testing Related, Playability Auto-Skip, Smooth Queue, WatchLive & HTTP /related ===');
+    const relatedRes = await getRelatedVideos(testVideoId, { limit: 5, guest: true });
+    assert(Array.isArray(relatedRes.items) && relatedRes.items.length >= 3, `Expected >= 3 related items, got ${relatedRes.items?.length}`);
+    assert(relatedRes.items.every(item => !item.isLive), 'Related items must exclude live streams by default');
+    assert(relatedRes.items.some(item => item.durationSec > 0), 'Expected related items with positive durations');
+    console.log(`getRelatedVideos OK: ${relatedRes.items.length} items (seed=${relatedRes.seedVideoId})`);
+
+    // Age-restricted guest check -> PlayabilityError(AGE_RESTRICTED_LOGIN_REQUIRED)
+    await assert.rejects(
+      () => resolveSabrContext('6LZM3_wp2ps', { guest: true, forceRefresh: true }),
+      err => err instanceof PlayabilityError && err.code === PLAYABILITY_CODES.AGE_RESTRICTED_LOGIN_REQUIRED
+    );
+    console.log('Age-restricted PlayabilityError(AGE_RESTRICTED_LOGIN_REQUIRED) verified.');
+
+    // streamQueue with age-restricted + unavailable -> auto-skip -> smooth WebM audio
+    const liveQueue = new AudioQueue({
+      autoQueue: false,
+      tracks: ['6LZM3_wp2ps', '00000000000', testVideoId],
+    });
+    const qStream = streamQueue(liveQueue, { guest: true, itag: 251, smooth: true });
+    const skippedCodes = [];
+    let qStartedId = null;
+    let qFirstChunk = null;
+    let qBytes = 0;
+    await new Promise((resolve, reject) => {
+      qStream.on('trackSkipped', evt => skippedCodes.push(evt.code));
+      qStream.on('trackStart', info => {
+        qStartedId = info.videoId;
+      });
+      qStream.on('data', chunk => {
+        if (!qFirstChunk) qFirstChunk = chunk;
+        qBytes += chunk.length;
+        if (qBytes >= 32 * 1024) {
+          qStream.destroy();
+          resolve();
+        }
+      });
+      qStream.on('error', reject);
+      qStream.on('close', resolve);
+      qStream.on('end', resolve);
+    });
+    assert(skippedCodes.includes(PLAYABILITY_CODES.AGE_RESTRICTED_LOGIN_REQUIRED), `Expected AGE_RESTRICTED skip, got ${skippedCodes}`);
+    assert(skippedCodes.includes(PLAYABILITY_CODES.UNAVAILABLE), `Expected UNAVAILABLE skip, got ${skippedCodes}`);
+    assert.strictEqual(qStartedId, testVideoId);
+    assert(qFirstChunk && qFirstChunk[0] === 0x1a && qFirstChunk[1] === 0x45 && qFirstChunk[2] === 0xdf && qFirstChunk[3] === 0xa3);
+    console.log(`streamQueue auto-skip + smooth WebM OK: skipped=[${skippedCodes.join(', ')}], streamed ${(qBytes / 1024).toFixed(1)} KB.`);
+
+    // watchLive live broadcast verification (discovers active broadcast dynamically)
+    const liveCandidates = await searchVideos('lofi live radio', 5);
+    let verifiedLiveId = null;
+    for (const cand of liveCandidates) {
+      try {
+        const lCtx = await resolveLiveContext(cand.videoId, { guest: true });
+        if (lCtx && lCtx.isLive && lCtx.streamUrl) {
+          verifiedLiveId = cand.videoId;
+          break;
+        }
+      } catch (e) {
+        // Candidate was not an active livestream; try next result
+      }
+    }
+    if (verifiedLiveId) {
+      const liveAudio = watchLive(verifiedLiveId, { guest: true });
+      const liveChunks = [];
+      let liveBytes = 0;
+      let segCount = 0;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          liveAudio.destroy();
+          reject(new Error('watchLive timed out waiting for live fMP4 segment'));
+        }, 25000);
+        liveAudio.on('liveSegment', () => {
+          segCount++;
+          if (segCount >= 1 && liveBytes > 0) {
+            clearTimeout(timer);
+            liveAudio.destroy();
+            resolve();
+          }
+        });
+        liveAudio.on('data', chunk => {
+          liveChunks.push(chunk);
+          liveBytes += chunk.length;
+        });
+        liveAudio.on('error', err => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        liveAudio.on('close', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      const liveBuf = Buffer.concat(liveChunks);
+      const liveU8 = new Uint8Array(liveBuf.buffer, liveBuf.byteOffset, liveBuf.byteLength);
+      const liveBoxes = parseIsoBoxes(liveU8);
+      const boxTypes = liveBoxes.map(b => b.type);
+      assert(boxTypes.includes('ftyp') && boxTypes.includes('moov'), `Expected ftyp+moov in watchLive output, got ${boxTypes}`);
+      assert(boxTypes.includes('moof') && boxTypes.includes('mdat'), `Expected moof+mdat in watchLive output, got ${boxTypes}`);
+      const firstMoof = liveBoxes.find(b => b.type === 'moof');
+      const liveDv = new DataView(liveU8.buffer, liveU8.byteOffset, liveU8.byteLength);
+      const moofKids = parseIsoBoxes(liveU8, firstMoof.dataStart, firstMoof.dataEnd);
+      const mfhdBox = moofKids.find(b => b.type === 'mfhd');
+      assert.strictEqual(liveDv.getUint32(mfhdBox.dataStart + 4, false), 1, 'First live mfhd seq must be 1');
+      const trafBox = moofKids.find(b => b.type === 'traf');
+      const tfdtBox = parseIsoBoxes(liveU8, trafBox.dataStart, trafBox.dataEnd).find(b => b.type === 'tfdt');
+      const tfdtVer = liveU8[tfdtBox.dataStart];
+      const liveTfdt = tfdtVer === 1
+        ? (BigInt(liveDv.getUint32(tfdtBox.dataStart + 4, false)) << 32n) | BigInt(liveDv.getUint32(tfdtBox.dataStart + 8, false))
+        : BigInt(liveDv.getUint32(tfdtBox.dataStart + 4, false));
+      assert.strictEqual(liveTfdt, 0n, `First live tfdt must be rebased to 0n, got ${liveTfdt}`);
+      console.log(`watchLive OK (${verifiedLiveId}): ${liveBytes}B, boxes=[${boxTypes.slice(0, 4).join(',')}], mfhd=1, tfdt=0n.`);
+    } else {
+      console.warn('[Notice] Skipping watchLive assertion: no active live stream returned by search right now.');
+    }
+
+    // HTTP GET /related?v=aqz-KE-bpKQ&limit=3
+    const srv3 = await startServer({ port: 0, host: '127.0.0.1' });
+    try {
+      const relHttp = await fetch(`${srv3.url}/related?v=${testVideoId}&limit=3`);
+      assert.strictEqual(relHttp.status, 200);
+      const relJson = await relHttp.json();
+      assert.strictEqual(relJson.seedVideoId, testVideoId);
+      assert(Array.isArray(relJson.items) && relJson.items.length >= 1 && relJson.items.length <= 3);
+      console.log(`HTTP /related OK: ${relJson.items.length} items.`);
+    } finally {
+      await srv3.close();
     }
   } catch (err) {
     if (process.env.CI) {

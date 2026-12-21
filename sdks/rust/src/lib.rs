@@ -1,13 +1,14 @@
-//! # `ytdlm-rs` — Real-Time YouTube SABR UMP Audio Streamer for Rust & Discord Bots
+//! # `ytdlm-rs` — Real-Time YouTube SABR UMP Audio Streamer for Rust
 //!
-//! Integrates `ytdlm` with Rust Discord voice libraries (`songbird`, `serenity`, `twilight`):
-//! 1. **Subprocess Live Pipe (`spawn_stream` / `spawn_stream_with_speed`)**: Spawns `ytdlm stream <url> -o -`
-//!    and yields an async `tokio::process::Child` whose `stdout` emits live WebM/Opus audio chunks immediately.
-//! 2. **HTTP Stream Gateway (`get_stream_url` / `get_stream_url_with_speed`)**: Returns an HTTP URL
-//!    (`http://127.0.0.1:8787/stream?v=...&speed=1.25`) that can be passed directly to
-//!    `songbird::input::HttpRequest::new(client, stream_url)`.
+//! Integrates `ytdlm` with Rust async audio engines, media players, and streaming pipelines:
+//! 1. **Subprocess Live Pipe (`spawn_stream` / `spawn_stream_with_speed` / `spawn_watchlive`)**:
+//!    Spawns `ytdlm stream` or `ytdlm watchlive` and yields an async `tokio::process::Child`
+//!    whose `stdout` emits live WebM/Opus or fMP4/AAC audio chunks immediately.
+//! 2. **HTTP Stream Gateway (`get_stream_url` / `get_stream_url_with_speed` / `get_watchlive_url`)**:
+//!    Returns an HTTP URL (`http://127.0.0.1:8787/stream?v=...&speed=1.25`) that can be passed
+//!    directly to any async HTTP audio client or decoder pipeline.
 //! 3. **Real-Time Speed Control (`0.10x` to `4.00x`)**: Supports fine-grained 2-decimal float speeds
-//!    (`0.10`, `0.11`, ..., `4.00`).
+//!    (`0.10`, `0.11`, ..., `4.00`), plus multi-profile CLI helpers.
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -141,6 +142,48 @@ fn validate_positional(val: &str, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Validates a profile or user identifier (`1..=128` chars in `[A-Za-z0-9._:@-]`,
+/// must not start with `-`, and must not be `.` or contain `..`).
+pub fn validate_id(val: &str, name: &str) -> io::Result<()> {
+    if val.is_empty() || val.len() > 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must be 1..=128 characters", name),
+        ));
+    }
+    if val.starts_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not start with '-'", name),
+        ));
+    }
+    if val == "." || val.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} contains invalid sequence", name),
+        ));
+    }
+    if matches!(
+        val,
+        "__proto__" | "constructor" | "prototype" | "toString" | "valueOf" | "hasOwnProperty"
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must not be a reserved identifier", name),
+        ));
+    }
+    if !val
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '@' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} contains disallowed characters", name),
+        ));
+    }
+    Ok(())
+}
+
 /// Normalizes and clamps playback speed to a 2-decimal float in `[0.10, 4.00]`.
 pub fn normalize_speed(speed: f64) -> f64 {
     if !speed.is_finite() || speed <= 0.0 {
@@ -259,15 +302,34 @@ impl YtdlmClient {
         self
     }
 
-    /// Returns a live HTTP streaming URL (`Content-Type: audio/webm; codecs="opus"`)
-    /// suitable for `songbird::input::HttpRequest::new(http_client, url)`.
+    /// Returns a live HTTP streaming URL (`Content-Type: audio/webm; codecs="opus"` or fMP4 AAC)
+    /// suitable for HTTP audio players and async decoder pipelines.
     pub fn get_stream_url(&self, url_or_query: &str, start_ms: u64) -> String {
         self.get_stream_url_with_speed(url_or_query, start_ms, self.default_speed)
     }
 
     /// Returns a live HTTP streaming URL with custom playback speed in `[0.10, 4.00]`.
     pub fn get_stream_url_with_speed(&self, url_or_query: &str, start_ms: u64, speed: f64) -> String {
-        let base = match validate_server_url(&self.server_url) {
+        let base = self.safe_base_url();
+        let encoded_v = urlencoding::encode(url_or_query);
+        let guest_flag = if self.force_guest { "1" } else { "0" };
+        let spd = normalize_speed(speed);
+        format!(
+            "{}/stream?v={}&itag={}&guest={}&start={}&speed={:.2}",
+            base, encoded_v, self.default_itag, guest_flag, start_ms, spd
+        )
+    }
+
+    /// Returns a live audio HTTP URL (`GET /watchlive`) for `ytdlm serve`.
+    pub fn get_watchlive_url(&self, url_or_query: &str, smooth: bool) -> String {
+        let base = self.safe_base_url();
+        let encoded_v = urlencoding::encode(url_or_query);
+        let smooth_flag = if smooth { "1" } else { "0" };
+        format!("{}/watchlive?v={}&smooth={}", base, encoded_v, smooth_flag)
+    }
+
+    fn safe_base_url(&self) -> String {
+        match validate_server_url(&self.server_url) {
             Ok(valid) => valid,
             Err(_) => {
                 // Defensively strip control/whitespace chars and query/fragment if `pub server_url` was mutated directly.
@@ -279,14 +341,7 @@ impl YtdlmClient {
                     .collect();
                 validate_server_url(&stripped).unwrap_or_else(|_| DEFAULT_SERVER_URL.to_string())
             }
-        };
-        let encoded_v = urlencoding::encode(url_or_query);
-        let guest_flag = if self.force_guest { "1" } else { "0" };
-        let spd = normalize_speed(speed);
-        format!(
-            "{}/stream?v={}&itag={}&guest={}&start={}&speed={:.2}",
-            base, encoded_v, self.default_itag, guest_flag, start_ms, spd
-        )
+        }
     }
 
     /// Fetches track metadata via `ytdlm info <url> -j -q`.
@@ -349,6 +404,104 @@ impl YtdlmClient {
         cmd.args(["--", url_or_query]);
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    }
+
+    /// Spawns a live gapless fMP4/AAC livestream audio pipe via
+    /// `ytdlm watchlive -o - -q [--smooth] -- <url_or_query>`.
+    pub fn spawn_watchlive(&self, url_or_query: &str, smooth: bool) -> io::Result<Child> {
+        validate_positional(url_or_query, "url_or_query")?;
+        let mut cmd = self.base_command();
+        cmd.args(["watchlive", "-o", "-", "-q"]);
+        if smooth {
+            cmd.arg("--smooth");
+        }
+        cmd.args(["--", url_or_query]);
+
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    }
+
+    /// Lists stored profile metadata via `ytdlm profile list -j -q`.
+    pub async fn list_profiles_json(&self) -> io::Result<serde_json::Value> {
+        let mut cmd = self.base_command();
+        cmd.args(["profile", "list", "-j", "-q"]);
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let err_str = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ytdlm profile list failed: {}", err_str),
+            ));
+        }
+
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Deletes a stored profile via `ytdlm profile delete -q -- <profile_id>`.
+    pub async fn delete_profile(&self, profile_id: &str) -> io::Result<()> {
+        validate_id(profile_id, "profile_id")?;
+        let mut cmd = self.base_command();
+        cmd.args(["profile", "delete", "-q", "--", profile_id]);
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let err_str = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ytdlm profile delete failed: {}", err_str),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Deletes a profile owned by `user_id` via
+    /// `ytdlm profile delete --owner <user_id> -q [-- <profile_id>]`.
+    pub async fn delete_own_profile(
+        &self,
+        user_id: &str,
+        profile_id: Option<&str>,
+    ) -> io::Result<()> {
+        validate_id(user_id, "user_id")?;
+        if let Some(pid) = profile_id {
+            validate_id(pid, "profile_id")?;
+        }
+        let mut cmd = self.base_command();
+        cmd.args(["profile", "delete", "--owner", user_id, "-q"]);
+        if let Some(pid) = profile_id {
+            cmd.args(["--", pid]);
+        }
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let err_str = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ytdlm profile delete failed: {}", err_str),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Maps a user identifier to a stored profile via `ytdlm map set -q -- <user_id> <profile_id>`.
+    pub async fn map_user_profile(&self, user_id: &str, profile_id: &str) -> io::Result<()> {
+        validate_id(user_id, "user_id")?;
+        validate_id(profile_id, "profile_id")?;
+        let mut cmd = self.base_command();
+        cmd.args(["map", "set", "-q", "--", user_id, profile_id]);
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let err_str = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ytdlm map set failed: {}", err_str),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Lists available video and audio formats via `ytdlm formats -j -q [--guest] -- <url>`.
@@ -479,5 +632,78 @@ mod tests {
         assert!(validate_cli_opt("", "quality", false).is_err());
         assert!(validate_cli_opt("  ", "output_path", true).is_err());
         assert!(validate_cli_opt("out\n.mp4", "output_path", true).is_err());
+    }
+
+    #[test]
+    fn validates_profile_and_user_ids() {
+        let max_len_id = "a".repeat(128);
+        let too_long_id = "a".repeat(129);
+        for good in [
+            "prof_abc123",
+            "user:42",
+            "alice@example.com",
+            "u-1.2",
+            max_len_id.as_str(),
+        ] {
+            assert!(validate_id(good, "id").is_ok(), "expected ok for {good:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "-prof",
+            "--owner",
+            ".",
+            "..",
+            "a..b",
+            "user/1",
+            "user\\1",
+            "user 1",
+            "user\n1",
+            "user\0",
+            "__proto__",
+            "constructor",
+            "prototype",
+            "toString",
+            "valueOf",
+            "hasOwnProperty",
+            too_long_id.as_str(),
+        ] {
+            let err = validate_id(bad, "id").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn builds_watchlive_urls() {
+        let mut client = YtdlmClient::default();
+        assert_eq!(
+            client.get_watchlive_url("jfKfPfyJRdk", false),
+            "http://127.0.0.1:8787/watchlive?v=jfKfPfyJRdk&smooth=0"
+        );
+        assert_eq!(
+            client.get_watchlive_url("lofi live radio", true),
+            "http://127.0.0.1:8787/watchlive?v=lofi%20live%20radio&smooth=1"
+        );
+
+        client.server_url = "http://127.0.0.1:9000/\r\n".to_string();
+        assert_eq!(
+            client.get_watchlive_url("jfKfPfyJRdk", true),
+            "http://127.0.0.1:9000/watchlive?v=jfKfPfyJRdk&smooth=1"
+        );
+
+        client.server_url = "file:///etc/passwd".to_string();
+        assert_eq!(
+            client.get_watchlive_url("jfKfPfyJRdk", false),
+            "http://127.0.0.1:8787/watchlive?v=jfKfPfyJRdk&smooth=0"
+        );
+    }
+
+    #[test]
+    fn spawn_watchlive_validates_target() {
+        let client = YtdlmClient::default();
+        for bad in ["", "   ", "abc\ndef", "abc\0def"] {
+            let err = client.spawn_watchlive(bad, true).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "expected error for {bad:?}");
+        }
     }
 }

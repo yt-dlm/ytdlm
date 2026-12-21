@@ -3,9 +3,13 @@
 const {
   createSabrAudioStream,
   createContinuousAudioStream,
+  streamQueue,
   downloadSabrAudio,
 } = require('./sabr-stream');
 const {
+  PLAYABILITY_CODES,
+  PlayabilityError,
+  classifyPlayability,
   extractVideoId,
   extractPlaylistId,
   parseDurationText,
@@ -13,17 +17,25 @@ const {
   sanitizeFilename,
   getGuestVisitorData,
   loadStoredAuth,
+  saveStoredAuth,
   clearStoredAuth,
   requestTvDeviceCode,
   pollTvDeviceToken,
   getValidTvAccessToken,
+  fetchTvPlayer,
+  fetchIosPlayer,
   searchVideos,
   getPlaylist,
+  getRelatedVideos,
   resolveSabrContext,
   resolveMediaFormats,
   clearContextCache,
 } = require('./innertube');
-const { decipherSabrUrl, getPlayerContext, clearDecipherCache } = require('./decipher');
+const {
+  decipherSabrUrl,
+  getPlayerContext,
+  clearDecipherCache,
+} = require('./decipher');
 const { startServer } = require('./server');
 const {
   MIN_PLAYBACK_SPEED,
@@ -72,6 +84,38 @@ const {
   buildAudioTrackOptions,
 } = require('./video-downloader');
 
+let _profileStoreMod = null;
+function getProfileStoreMod() {
+  if (!_profileStoreMod) {
+    _profileStoreMod = require('./profile-store');
+  }
+  return _profileStoreMod;
+}
+
+let _smoothStreamMod = null;
+function getSmoothStreamMod() {
+  if (!_smoothStreamMod) {
+    _smoothStreamMod = require('./smooth-stream');
+  }
+  return _smoothStreamMod;
+}
+
+let _queueMod = null;
+function getQueueMod() {
+  if (!_queueMod) {
+    _queueMod = require('./queue');
+  }
+  return _queueMod;
+}
+
+let _watchLiveMod = null;
+function getWatchLiveMod() {
+  if (!_watchLiveMod) {
+    _watchLiveMod = require('./watchlive');
+  }
+  return _watchLiveMod;
+}
+
 /**
  * High-level helper to get clean track metadata + SABR stream info.
  */
@@ -80,6 +124,7 @@ async function getInfo(videoIdOrQuery, options = {}) {
   const speed = normalizePlaybackSpeed(options.speed);
   const preservePitch = options.preservePitch !== false;
   const atempoFilter = buildAtempoFilter(speed, { preservePitch });
+  const ext = ctx.container === 'mp4' ? 'm4a' : 'opus';
   return {
     videoId: ctx.videoId,
     url: `https://www.youtube.com/watch?v=${ctx.videoId}`,
@@ -90,16 +135,19 @@ async function getInfo(videoIdOrQuery, options = {}) {
     effectiveDurationMs: Math.round((ctx.durationMs || 0) / speed),
     thumbnail: ctx.thumbnail,
     itag: ctx.itag,
+    container: ctx.container || 'webm',
     mimeType: ctx.mimeType,
     bitrate: ctx.bitrate,
     sampleRate: ctx.sampleRate,
     channels: ctx.channels,
     isGuest: ctx.isGuest,
+    profileId: ctx.profileId || null,
+    isLive: Boolean(ctx.isLive),
     mode: ctx.mode,
     speed,
     preservePitch,
     atempoFilter,
-    filename: sanitizeFilename(ctx.title, ctx.author, ctx.itag),
+    filename: sanitizeFilename(ctx.title, ctx.author, ctx.itag, ext),
   };
 }
 
@@ -109,30 +157,92 @@ class Ytdlm {
   }
 
   stream(videoIdOrQuery, options = {}) {
-    return createSabrAudioStream(videoIdOrQuery, { ...this.defaultOptions, ...options });
+    return createSabrAudioStream(videoIdOrQuery, {
+      ...this.defaultOptions,
+      ...options,
+    });
   }
 
   streamContinuous(tracksOrProvider, options = {}) {
-    return createContinuousAudioStream(tracksOrProvider, { ...this.defaultOptions, ...options });
+    return createContinuousAudioStream(tracksOrProvider, {
+      ...this.defaultOptions,
+      ...options,
+    });
+  }
+
+  watchLive(target, opts = {}) {
+    return getWatchLiveMod().watchLive(target, {
+      ...this.defaultOptions,
+      ...opts,
+    });
+  }
+
+  watchlive(target, opts = {}) {
+    return this.watchLive(target, opts);
+  }
+
+  getRelated(target, opts = {}) {
+    return getRelatedVideos(target, {
+      ...this.defaultOptions,
+      ...opts,
+    });
+  }
+
+  createQueue(opts = {}) {
+    return getQueueMod().createAudioQueue({
+      ...this.defaultOptions,
+      ...opts,
+    });
+  }
+
+  streamQueue(queue, opts = {}) {
+    return streamQueue(queue, {
+      ...this.defaultOptions,
+      ...opts,
+    });
+  }
+
+  createSmoothStream(opts = {}) {
+    return getSmoothStreamMod().createSmoothStream(opts);
+  }
+
+  getProfileStore() {
+    if (this.defaultOptions && this.defaultOptions.profileStore) {
+      return this.defaultOptions.profileStore;
+    }
+    return getProfileStoreMod().getDefaultProfileStore();
   }
 
   download(videoIdOrQuery, outputPath = null, options = {}) {
-    return downloadSabrAudio(videoIdOrQuery, outputPath, { ...this.defaultOptions, ...options });
+    return downloadSabrAudio(videoIdOrQuery, outputPath, {
+      ...this.defaultOptions,
+      ...options,
+    });
   }
 
   downloadVideo(videoIdOrQuery, outputPath = null, options = {}) {
-    return downloadVideo(videoIdOrQuery, outputPath, { ...this.defaultOptions, ...options });
+    return downloadVideo(videoIdOrQuery, outputPath, {
+      ...this.defaultOptions,
+      ...options,
+    });
   }
 
   listFormats(videoIdOrQuery, options = {}) {
-    return listFormats(videoIdOrQuery, { ...this.defaultOptions, ...options });
+    return listFormats(videoIdOrQuery, {
+      ...this.defaultOptions,
+      ...options,
+    });
   }
 
   getPlaylist(playlistIdOrUrl, limit = 100) {
     return getPlaylist(playlistIdOrUrl, limit);
   }
 
-  downloadPlaylist(playlistIdOrUrl, outputDirOrTemplate = '.', options = {}) {
+  downloadPlaylist(
+    playlistIdOrUrl,
+    outputDirOrTemplate = '.',
+    options = {}
+  ) {
     return downloadPlaylist(
       playlistIdOrUrl,
       outputDirOrTemplate,
@@ -141,7 +251,10 @@ class Ytdlm {
   }
 
   getSubtitles(videoIdOrQuery, options = {}) {
-    return getSubtitles(videoIdOrQuery, { ...this.defaultOptions, ...options });
+    return getSubtitles(videoIdOrQuery, {
+      ...this.defaultOptions,
+      ...options,
+    });
   }
 
   downloadSubtitles(videoIdOrQuery, outputBasePath, options = {}) {
@@ -153,7 +266,10 @@ class Ytdlm {
   }
 
   getInfo(videoIdOrQuery, options = {}) {
-    return getInfo(videoIdOrQuery, { ...this.defaultOptions, ...options });
+    return getInfo(videoIdOrQuery, {
+      ...this.defaultOptions,
+      ...options,
+    });
   }
 
   search(query, limit = 5) {
@@ -178,12 +294,13 @@ class Ytdlm {
   }
 }
 
-module.exports = {
+const api = {
   Ytdlm,
   streamAudio: createSabrAudioStream,
   createSabrAudioStream,
   streamContinuous: createContinuousAudioStream,
   createContinuousAudioStream,
+  streamQueue,
   downloadAudio: downloadSabrAudio,
   downloadSabrAudio,
   downloadVideo,
@@ -214,9 +331,16 @@ module.exports = {
   clearContextCache,
   clearDecipherCache,
   searchVideos,
+  getRelatedVideos,
   extractVideoId,
   sanitizeFilename,
   getGuestVisitorData,
+  PLAYABILITY_CODES,
+  PlayabilityError,
+  classifyPlayability,
+  fetchTvPlayer,
+  fetchIosPlayer,
+  saveStoredAuth,
   normalizePlaybackSpeed,
   buildAtempoFilter,
   MIN_PLAYBACK_SPEED,
@@ -224,6 +348,7 @@ module.exports = {
   startServer,
   auth: {
     loadStoredAuth,
+    saveStoredAuth,
     clearStoredAuth,
     requestTvDeviceCode,
     pollTvDeviceToken,
@@ -261,3 +386,48 @@ module.exports = {
     clearDecipherCache,
   },
 };
+
+function defineLazyExports(target, loader, names) {
+  for (const name of names) {
+    Object.defineProperty(target, name, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return loader()[name];
+      },
+    });
+  }
+}
+
+defineLazyExports(api, getProfileStoreMod, [
+  'ProfileStore',
+  'SqliteAdapter',
+  'EncryptedFileAdapter',
+  'ProfileStoreError',
+  'PROFILE_ERROR_CODES',
+  'getDefaultProfileStore',
+  'resetDefaultProfileStore',
+  'isSqliteAvailable',
+]);
+
+defineLazyExports(api, getSmoothStreamMod, [
+  'SmoothStreamPacer',
+  'createSmoothStream',
+  'pipeSmooth',
+]);
+
+defineLazyExports(api, getQueueMod, [
+  'AudioQueue',
+  'QueueManager',
+  'createAudioQueue',
+  'createQueueManager',
+]);
+
+defineLazyExports(api, getWatchLiveMod, [
+  'watchLive',
+  'watchlive',
+  'resolveLiveContext',
+  'parseLiveFmp4Segment',
+]);
+
+module.exports = api;

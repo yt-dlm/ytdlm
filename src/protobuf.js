@@ -1,6 +1,7 @@
 'use strict';
 
 const UMP_AUDIO_ITAGS = new Set([774, 251, 250, 249, 141, 140, 139, 171]);
+const UMP_MP4_ITAGS = new Set([141, 140, 139]);
 
 function pbReadVarint(u8, pos, end = u8.length) {
   let result = 0n;
@@ -283,9 +284,13 @@ function demuxUmp(u8, targetItag = 251, exactItag = false) {
       const hidV = umpReadVarint(u8, dOff, dOff + pSize);
       if (hidV) {
         const hdr = headersById.get(hidV[0]);
-        const matchesItag = hdr && (exactItag || targetItag === 774
-          ? hdr.itag === targetItag
-          : (hdr.itag === targetItag || UMP_AUDIO_ITAGS.has(hdr.itag)));
+        const strict =
+          exactItag || targetItag === 774 || UMP_MP4_ITAGS.has(targetItag);
+        const matchesItag =
+          hdr &&
+          (strict
+            ? hdr.itag === targetItag
+            : hdr.itag === targetItag || UMP_AUDIO_ITAGS.has(hdr.itag));
         if (matchesItag && hidV[1] < dOff + pSize) {
           hdr.chunks.push(u8.subarray(hidV[1], dOff + pSize));
         }
@@ -297,8 +302,8 @@ function demuxUmp(u8, targetItag = 251, exactItag = false) {
       if (f7 && f7.wireType === 2) {
         nextPlaybackCookie = u8.slice(f7.valueOff, f7.valueOff + f7.valueLen);
       }
-    } else if (pType === 43 || pType === 42 || pType === 33) {
-      // SabrRedirect (Part 43 / 33) or SabrError (Part 42 / 43 without URL)
+    } else if (pType === 43 || pType === 33) {
+      // SabrRedirect (Part 43 / 33); Part 42 is FormatInitializationMetadata
       const sr = pbParseMessage(u8, dOff, dOff + pSize);
       const f1 = sr?.get(1)?.[0];
       let foundRedirect = false;
@@ -309,7 +314,7 @@ function demuxUmp(u8, targetItag = 251, exactItag = false) {
           foundRedirect = true;
         }
       }
-      if (!foundRedirect && (pType === 42 || pType === 43)) {
+      if (!foundRedirect && pType === 43) {
         sabrError = true;
       }
     }
@@ -317,16 +322,32 @@ function demuxUmp(u8, targetItag = 251, exactItag = false) {
   }
 
   const segments = [];
+  const strict =
+    exactItag || targetItag === 774 || UMP_MP4_ITAGS.has(targetItag);
   for (const h of headersById.values()) {
-    const matchesItag = exactItag || targetItag === 774
+    const matchesItag = strict
       ? h.itag === targetItag
-      : (h.itag === targetItag || UMP_AUDIO_ITAGS.has(h.itag));
+      : h.itag === targetItag || UMP_AUDIO_ITAGS.has(h.itag);
     if (matchesItag && h.chunks.length > 0) {
       const data = pbConcatChunks(h.chunks);
-      const isEbmlInit = data.length >= 4 && data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3;
+      const isEbmlInit =
+        data.length >= 4 &&
+        data[0] === 0x1a &&
+        data[1] === 0x45 &&
+        data[2] === 0xdf &&
+        data[3] === 0xa3;
+      const isMp4Init =
+        (exactItag ||
+          UMP_MP4_ITAGS.has(targetItag) ||
+          UMP_MP4_ITAGS.has(h.itag)) &&
+        data.length >= 8 &&
+        data[4] === 0x66 &&
+        data[5] === 0x74 &&
+        data[6] === 0x79 &&
+        data[7] === 0x70;
       segments.push({
         itag: h.itag || targetItag,
-        isInit: h.isInit || isEbmlInit,
+        isInit: h.isInit || isEbmlInit || isMp4Init,
         seq: h.seq,
         startMs: h.startMs,
         durMs: h.durMs,
@@ -408,7 +429,8 @@ function demuxUmpTrack(u8, targetItag, targetXtags = null) {
       if (f7 && f7.wireType === 2) {
         nextPlaybackCookie = u8.slice(f7.valueOff, f7.valueOff + f7.valueLen);
       }
-    } else if (pType === 43 || pType === 42 || pType === 33) {
+    } else if (pType === 43 || pType === 33) {
+      // Part 42 is FormatInitializationMetadata, not SabrError
       const sr = pbParseMessage(u8, dOff, dOff + pSize);
       const f1 = sr?.get(1)?.[0];
       let foundRedirect = false;
@@ -419,7 +441,7 @@ function demuxUmpTrack(u8, targetItag, targetXtags = null) {
           foundRedirect = true;
         }
       }
-      if (!foundRedirect && (pType === 42 || pType === 43)) {
+      if (!foundRedirect && pType === 43) {
         sabrError = true;
       }
     }

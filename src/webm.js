@@ -504,7 +504,7 @@ function getClusterDurationMs(bytes, clusterStart = 0) {
 /**
  * Builds a patched WebM Init Segment for LIVE / PIPE streaming.
  * Uses the standard 8-byte EBML unknown/indeterminate Segment size (0x01FFFFFFFFFFFFFF)
- * so FFmpeg, @discordjs/voice, Lavaplayer, and GStreamer can stream Clusters immediately!
+ * so FFmpeg, GStreamer, and streaming media players can stream Clusters immediately!
  */
 function buildStreamingWebmInit(initBytes, durationMs = 0, speed = 1.0) {
   const parsed = parseAndPatchWebmInit(initBytes, durationMs, speed);

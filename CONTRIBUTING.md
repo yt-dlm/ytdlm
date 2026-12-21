@@ -1,6 +1,6 @@
 # Contributing to ytdlm
 
-First off, thank you for considering contributing to **`ytdlm`**! Like `yt-dlp`, this project thrives on community contributions—whether you are updating InnerTube/SABR protocol fields, improving EBML/WebM container assembly, or expanding our multi-language Discord bot SDKs (`JavaScript`, `Python`, `Java`, `Rust`, `Go`, `C#`).
+First off, thank you for considering contributing to **`ytdlm`**! Like `yt-dlp`, this project thrives on community contributions—whether you are updating InnerTube/SABR protocol fields, improving EBML/WebM container assembly, or expanding our multi-language SDKs (`JavaScript`, `Python`, `Java`, `Rust`, `Go`, `C#`).
 
 To keep the repository fast, maintainable, and legally protected for all contributors, please follow the guidelines below.
 

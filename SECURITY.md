@@ -2,12 +2,13 @@
 
 ## Supported Versions
 
-Security updates are provided for the current `1.2.x` release line.
+Security updates are provided for the current `1.3.x` release line, with critical security fixes backported to `1.2.x`.
 
-| Version | Supported |
-| ------- | --------- |
-| 1.2.x   | Yes       |
-| < 1.2   | No        |
+| Version | Supported      |
+| ------- | -------------- |
+| 1.3.x   | Yes            |
+| 1.2.x   | Security fixes |
+| < 1.2   | No             |
 
 ## Reporting a Vulnerability
 

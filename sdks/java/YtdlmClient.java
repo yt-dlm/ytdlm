@@ -21,11 +21,11 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * YtdlmClient — Java 11+ SDK for Real-Time YouTube SABR UMP Audio Streaming.
  *
- * Compatible with:
- * - JDA (Java Discord API)
- * - Lavaplayer / Lavalink (via HTTP Stream URL `getStreamUrl(...)` or `HttpAudioSourceManager`)
- * - Direct `ProcessBuilder` stdout `InputStream` pipe (`openStreamPipe(...)`)
- * - Real-time Playback Speed Control from 0.10x to 4.00x (`speed` parameter)
+ * Capabilities:
+ * - HTTP audio gateway URLs (`getStreamUrl(...)`, `getWatchLiveUrl(...)`) for media players and audio pipelines
+ * - Direct `ProcessBuilder` stdout `InputStream` pipes (`openStreamPipe(...)`, `openWatchLiveProcess(...)`)
+ * - Real-time playback speed control from 0.10x to 4.00x (`speed` parameter)
+ * - Related recommendations, multi-profile management, and user-to-profile mapping via HTTP and CLI
  */
 public class YtdlmClient {
 
@@ -165,7 +165,7 @@ public class YtdlmClient {
     }
 
     /**
-     * Returns a direct HTTP streaming URL for Lavaplayer / Lavalink `playerManager.loadItem(...)`.
+     * Returns a direct HTTP streaming URL for audio players and media pipelines.
      * Requires `ytdlm serve --port 8787` running locally or in a sidecar container.
      */
     public String getStreamUrl(String videoUrlOrQuery) {
@@ -239,6 +239,109 @@ public class YtdlmClient {
     }
 
     /**
+     * Returns a direct HTTP live audio streaming URL (`GET /watchlive`) for `ytdlm serve`.
+     */
+    public String getWatchLiveUrl(String videoUrlOrQuery, boolean smooth) {
+        validatePositional(videoUrlOrQuery, "videoUrlOrQuery");
+        String encodedV = URLEncoder.encode(videoUrlOrQuery, StandardCharsets.UTF_8);
+        String smoothFlag = smooth ? "1" : "0";
+        return String.format(Locale.US, "%s/watchlive?v=%s&smooth=%s",
+                this.serverUrl, encodedV, smoothFlag);
+    }
+
+    /**
+     * Spawns `ytdlm watchlive -o - -q [--smooth] -- <url>` and returns the live Process.
+     * Read gapless fMP4/AAC live audio chunks immediately via `process.getInputStream()`.
+     */
+    public Process openWatchLiveProcess(String videoUrlOrQuery, boolean smooth) throws IOException {
+        validatePositional(videoUrlOrQuery, "videoUrlOrQuery");
+        List<String> cmd = buildCommand("watchlive", "-o", "-", "-q");
+        if (smooth) {
+            cmd.add("--smooth");
+        }
+        cmd.add("--");
+        cmd.add(videoUrlOrQuery);
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+        return pb.start();
+    }
+
+    /**
+     * Fetches related / up-next recommendations JSON from the `ytdlm serve` HTTP gateway (`GET /related`).
+     */
+    public String getRelatedJsonViaHttp(String videoUrlOrQuery, int limit, boolean personalized)
+            throws IOException, InterruptedException {
+        validatePositional(videoUrlOrQuery, "videoUrlOrQuery");
+        String encodedV = URLEncoder.encode(videoUrlOrQuery, StandardCharsets.UTF_8);
+        int safeLimit = Math.max(1, Math.min(50, limit));
+        String personalizedFlag = personalized ? "1" : "0";
+        String url = String.format(Locale.US, "%s/related?v=%s&limit=%d&personalized=%s",
+                this.serverUrl, encodedV, safeLimit, personalizedFlag);
+
+        HttpRequest req = buildGetRequest(url);
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() != 200) {
+            throw new IOException("ytdlm HTTP /related error " + resp.statusCode() + ": " + resp.body());
+        }
+        return resp.body();
+    }
+
+    /**
+     * Lists stored profile metadata JSON via CLI (`ytdlm profile list -j -q`).
+     */
+    public String listProfilesJsonViaCli() throws IOException, InterruptedException {
+        List<String> cmd = buildCommand("profile", "list", "-j", "-q");
+        return runCliStdout(cmd, DEFAULT_INFO_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Deletes a stored profile (logs out and cascades user unmapping) via CLI (`ytdlm profile delete`).
+     */
+    public void deleteProfileViaCli(String profileId) throws IOException, InterruptedException {
+        String safeProfileId = validateId(profileId, "profileId");
+        List<String> cmd = buildCommand("profile", "delete", "-q", "--", safeProfileId);
+        runCliAction(cmd, DEFAULT_INFO_TIMEOUT_SECONDS, "ytdlm profile delete CLI");
+    }
+
+    /**
+     * Deletes a profile owned by `userId` via CLI (`ytdlm profile delete --owner <userId>`).
+     * When `profileId` is null, the CLI resolves the user's mapped or sole owned profile.
+     */
+    public void deleteOwnProfileViaCli(String userId, String profileId) throws IOException, InterruptedException {
+        String safeUserId = validateId(userId, "userId");
+        List<String> cmd = buildCommand("profile", "delete", "--owner", safeUserId, "-q");
+        if (profileId != null) {
+            String safeProfileId = validateId(profileId, "profileId");
+            cmd.add("--");
+            cmd.add(safeProfileId);
+        }
+        runCliAction(cmd, DEFAULT_INFO_TIMEOUT_SECONDS, "ytdlm profile delete CLI");
+    }
+
+    /**
+     * Maps `userId` to `profileId` via CLI (`ytdlm map set`).
+     */
+    public void mapUserProfileViaCli(String userId, String profileId) throws IOException, InterruptedException {
+        String safeUserId = validateId(userId, "userId");
+        String safeProfileId = validateId(profileId, "profileId");
+        List<String> cmd = buildCommand("map", "set", "-q", "--", safeUserId, safeProfileId);
+        runCliAction(cmd, DEFAULT_INFO_TIMEOUT_SECONDS, "ytdlm map set CLI");
+    }
+
+    /**
+     * Locks `userId` to a single profile via CLI (`ytdlm map lock`).
+     * When `profileId` is null, the CLI locks the user's current mapped profile.
+     */
+    public void lockUserProfileViaCli(String userId, String profileId) throws IOException, InterruptedException {
+        String safeUserId = validateId(userId, "userId");
+        List<String> cmd = buildCommand("map", "lock", "-q", "--", safeUserId);
+        if (profileId != null) {
+            cmd.add(validateId(profileId, "profileId"));
+        }
+        runCliAction(cmd, DEFAULT_INFO_TIMEOUT_SECONDS, "ytdlm map lock CLI");
+    }
+
+    /**
      * Fetches JSON metadata via CLI (`ytdlm info <url> -j -q`).
      */
     public String getInfoJsonViaCli(String videoUrlOrQuery) throws IOException, InterruptedException {
@@ -249,45 +352,7 @@ public class YtdlmClient {
         }
         cmd.add("--");
         cmd.add(videoUrlOrQuery);
-
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectError(ProcessBuilder.Redirect.DISCARD);
-        Process proc = pb.start();
-
-        StringBuffer stdoutBuf = new StringBuffer();
-        AtomicReference<IOException> readErr = new AtomicReference<>();
-        Thread readerThread = new Thread(() -> {
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    stdoutBuf.append(line).append('\n');
-                }
-            } catch (IOException e) {
-                readErr.set(e);
-            }
-        }, "ytdlm-cli-stdout");
-        readerThread.setDaemon(true);
-        readerThread.start();
-
-        try {
-            boolean finished = proc.waitFor(DEFAULT_INFO_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (!finished) {
-                proc.destroyForcibly();
-                throw new IOException("ytdlm CLI timed out after " + DEFAULT_INFO_TIMEOUT_SECONDS + "s");
-            }
-            readerThread.join(5000);
-            if (readErr.get() != null) {
-                throw readErr.get();
-            }
-            int code = proc.exitValue();
-            if (code != 0) {
-                throw new IOException("ytdlm CLI exited with code " + code);
-            }
-            return stdoutBuf.toString();
-        } finally {
-            proc.destroyForcibly();
-        }
+        return runCliStdout(cmd, DEFAULT_INFO_TIMEOUT_SECONDS);
     }
 
     /**
@@ -433,6 +498,121 @@ public class YtdlmClient {
                 }
             }
         };
+    }
+
+    /**
+     * Validates a profile or user identifier (1..128 chars in [A-Za-z0-9._:@-],
+     * must not start with '-', and must not be '.' or contain '..').
+     */
+    public static String validateId(String value, String name) {
+        if (value == null || value.isEmpty() || value.length() > 128) {
+            throw new IllegalArgumentException(name + " must be 1..128 characters");
+        }
+        if (value.startsWith("-")) {
+            throw new IllegalArgumentException(name + " must not start with '-'");
+        }
+        if (".".equals(value) || value.contains("..")) {
+            throw new IllegalArgumentException(name + " contains invalid path sequence");
+        }
+        if ("__proto__".equals(value)
+                || "constructor".equals(value)
+                || "prototype".equals(value)
+                || "toString".equals(value)
+                || "valueOf".equals(value)
+                || "hasOwnProperty".equals(value)) {
+            throw new IllegalArgumentException(name + " must not be a reserved identifier");
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == ':' || c == '@' || c == '-';
+            if (!ok) {
+                throw new IllegalArgumentException(name + " contains disallowed characters");
+            }
+        }
+        return value;
+    }
+
+    private String runCliStdout(List<String> cmd, long timeoutSeconds) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+        Process proc = pb.start();
+
+        StringBuffer stdoutBuf = new StringBuffer();
+        AtomicReference<IOException> readErr = new AtomicReference<>();
+        Thread readerThread = new Thread(() -> {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    stdoutBuf.append(line).append('\n');
+                }
+            } catch (IOException e) {
+                readErr.set(e);
+            }
+        }, "ytdlm-cli-stdout");
+        readerThread.setDaemon(true);
+        readerThread.start();
+
+        try {
+            boolean finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                throw new IOException("ytdlm CLI timed out after " + timeoutSeconds + "s");
+            }
+            readerThread.join(5000);
+            if (readErr.get() != null) {
+                throw readErr.get();
+            }
+            int code = proc.exitValue();
+            if (code != 0) {
+                throw new IOException("ytdlm CLI exited with code " + code);
+            }
+            return stdoutBuf.toString();
+        } finally {
+            proc.destroyForcibly();
+        }
+    }
+
+    private void runCliAction(List<String> cmd, long timeoutSeconds, String label)
+            throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        Process proc = pb.start();
+
+        StringBuffer errBuf = new StringBuffer();
+        Thread errThread = new Thread(() -> {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(proc.getErrorStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (errBuf.length() < MAX_CLI_ERR_CHARS) {
+                        errBuf.append(line).append('\n');
+                    }
+                }
+            } catch (IOException ignored) {
+                // Pipe closed on process termination.
+            }
+        }, "ytdlm-cli-stderr");
+        errThread.setDaemon(true);
+        errThread.start();
+
+        try {
+            boolean finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                throw new IOException(label + " timed out after " + timeoutSeconds + "s");
+            }
+            errThread.join(5000);
+            int code = proc.exitValue();
+            if (code != 0) {
+                throw new IOException(label + " exited with code " + code + ": " + errBuf.toString().trim());
+            }
+        } finally {
+            proc.destroyForcibly();
+        }
     }
 
     private static String validateCliOption(String value, String name, boolean allowDash) {

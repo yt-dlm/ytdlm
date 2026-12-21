@@ -59,7 +59,7 @@ This notice explicitly establishes **universal non-responsibility across all par
 
 ## 5. No Affiliation, Sponsorship, or Endorsement
 
-`ytdlm` is an independent, community-maintained open-source software project. It is **not affiliated with, associated with, authorized by, endorsed by, sponsored by, or officially connected in any way** to **YouTube**, **Google LLC**, **Alphabet Inc.**, **Discord Inc.**, or any of their subsidiaries, affiliates, or partners.
+`ytdlm` is an independent, community-maintained open-source software project. It is **not affiliated with, associated with, authorized by, endorsed by, sponsored by, or officially connected in any way** to **YouTube**, **Google LLC**, **Alphabet Inc.**, or any of their subsidiaries, affiliates, or partners.
 
 All product names, trademarks, service marks, logos, and brand names referenced in this repository or its documentation are the property of their respective owners and are used strictly for technical interoperability identification.
 

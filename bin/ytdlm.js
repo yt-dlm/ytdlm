@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const pkg = require('../package.json');
+const ytdlm = require('../src/index');
 const {
   streamAudio,
   downloadAudio,
@@ -24,11 +25,12 @@ const {
   extractPlaylistId,
   getInfo,
   searchVideos,
+  getRelatedVideos,
   sanitizeFilename,
   startServer,
   auth,
   muxer,
-} = require('../src/index');
+} = ytdlm;
 
 const AUDIO_ITAG_STRS = new Set([
   '139', '140', '141', '171', '249', '250', '251',
@@ -50,6 +52,14 @@ function parseStrictInt(raw, flagName, min, max) {
   return n;
 }
 
+function buildAuthStreamOpts(args) {
+  const opts = {};
+  if (args.profile) opts.profileId = args.profile;
+  if (args.user) opts.userId = args.user;
+  if (args.webmOnly) opts.webmOnly = true;
+  return opts;
+}
+
 function printHelp() {
   const lines = [
     `ytdlm v${pkg.version} - Pure-JS YouTube Media Tool`,
@@ -60,7 +70,11 @@ function printHelp() {
     '  ytdlm download <url_or_query> [options]',
     '  ytdlm audio <url_or_query> [options]',
     '  ytdlm stream <url_or_query> [options]',
+    '  ytdlm watchlive <url_or_query> [options]',
     '  ytdlm <url_or_query> -o - [options]',
+    '  ytdlm queue <related|stream> <url_or_query>',
+    '  ytdlm profile <login|list|delete|health|rotate-key>',
+    '  ytdlm map <set|get|remove|list|lock|unlock|single-mode>',
     '  ytdlm formats <url_or_query> [-j]',
     '  ytdlm playlist <playlist_url> [options]',
     '  ytdlm subs <url_or_query> [--sub-langs en,vi]',
@@ -100,8 +114,20 @@ function printHelp() {
     '  --get-filename         Print resolved filename',
     '  --skip-download        Do not download media',
     '',
-    'STREAM & GENERAL OPTIONS:',
+    'STREAM, QUEUE, PROFILE & GENERAL OPTIONS:',
     '  -o, --output <path>    File, dir, template, or -',
+    '  --profile <id>         Use stored auth profile',
+    '  --user <id>            Resolve mapped user profile',
+    '  --smooth               Smooth paced media output',
+    '  --webm-only            Force WebM/Opus audio only',
+    '  --personalized         Use profile recs in queue',
+    '  --no-personalized      Disable profile recs',
+    '  --auto-queue           Enable queue auto-refill',
+    '  --no-auto-queue        Disable queue auto-refill',
+    '  --max-size <n>         Queue FIFO cap (0=unlimited)',
+    '  --owner <userId>       Profile owner user ID',
+    '  --label <text>         Profile display label',
+    '  --id <id>              Explicit profile ID',
     '  --guest                Force Guest TVHTML5 mode',
     '  --start <ms>           Stream start offset (ms)',
     '  --speed <0.10..4.00>   Audio speed (e.g. 1.25)',
@@ -179,6 +205,16 @@ function parseArgs(argv) {
     startMs: 0,
     speed: 1.0,
     preservePitch: true,
+    profile: null,
+    user: null,
+    smooth: false,
+    webmOnly: false,
+    personalized: undefined,
+    autoQueue: undefined,
+    maxSize: null,
+    owner: null,
+    label: null,
+    id: null,
     json: false,
     quiet: false,
     limit: 5,
@@ -192,6 +228,10 @@ function parseArgs(argv) {
 
   const knownCommands = new Set([
     'stream',
+    'watchlive',
+    'profile',
+    'map',
+    'queue',
     'download',
     'video',
     'dl-video',
@@ -261,6 +301,18 @@ function parseArgs(argv) {
       args.listFormats = true;
     } else if (a === '--guest') {
       args.guest = true;
+    } else if (a === '--smooth') {
+      args.smooth = true;
+    } else if (a === '--webm-only') {
+      args.webmOnly = true;
+    } else if (a === '--personalized') {
+      args.personalized = true;
+    } else if (a === '--no-personalized') {
+      args.personalized = false;
+    } else if (a === '--auto-queue') {
+      args.autoQueue = true;
+    } else if (a === '--no-auto-queue') {
+      args.autoQueue = false;
     } else if (a === '--loop' || a === '--infinite') {
       args.loop = true;
     } else if (a === '--no-preserve-pitch' || a === '--tape') {
@@ -301,6 +353,18 @@ function parseArgs(argv) {
       args.skipDownload = true;
     } else if (a === '-o' || a === '--output') {
       args.output = takeVal(a, true);
+    } else if (a === '--profile') {
+      args.profile = takeVal(a);
+    } else if (a === '--user') {
+      args.user = takeVal(a);
+    } else if (a === '--owner') {
+      args.owner = takeVal(a);
+    } else if (a === '--label') {
+      args.label = takeVal(a);
+    } else if (a === '--id') {
+      args.id = takeVal(a);
+    } else if (a === '--max-size') {
+      args.maxSize = parseStrictInt(takeVal(a), a, 0, 10000);
     } else if (a === '-f' || a === '--format' || a === '--itag') {
       const val = takeVal(a);
       args.formatExpr = val;
@@ -337,7 +401,12 @@ function parseArgs(argv) {
     } else if (a === '--download-archive') {
       args.downloadArchive = takeVal(a);
     } else if (a === '--start' || a === '--start-ms') {
-      args.startMs = parseStrictInt(takeVal(a), a, 0, Number.MAX_SAFE_INTEGER);
+      args.startMs = parseStrictInt(
+        takeVal(a),
+        a,
+        0,
+        Number.MAX_SAFE_INTEGER
+      );
     } else if (a === '--speed' || a === '--rate') {
       args.speed = takeVal(a);
     } else if (a === '-n' || a === '--limit') {
@@ -421,6 +490,57 @@ function resolveCliPath(outSpec, meta) {
   return outSpec;
 }
 
+function pipeStreamToTarget(mediaStream, outPath, args) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err = null) => {
+      if (done) return;
+      done = true;
+      process.removeListener('SIGINT', onSigInt);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onSigInt = () => {
+      mediaStream.destroy();
+      finish();
+    };
+    process.once('SIGINT', onSigInt);
+
+    mediaStream.on('error', err => finish(err));
+
+    if (outPath === '-') {
+      const onStdoutErr = err => {
+        if (err && err.code === 'EPIPE') {
+          mediaStream.destroy();
+          finish();
+        } else {
+          finish(err);
+        }
+      };
+      process.stdout.once('error', onStdoutErr);
+      mediaStream.once('end', () => {
+        process.stdout.removeListener('error', onStdoutErr);
+        finish();
+      });
+      mediaStream.pipe(process.stdout);
+      return;
+    }
+
+    const resolvedOut = path.resolve(outPath);
+    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+    const fileStream = fs.createWriteStream(resolvedOut);
+    fileStream.on('error', err => {
+      mediaStream.destroy();
+      finish(err);
+    });
+    fileStream.on('finish', () => {
+      if (!args.quiet) process.stderr.write('\n');
+      finish();
+    });
+    mediaStream.pipe(fileStream);
+  });
+}
+
 async function writeCliSidecars(finalPath, media, args) {
   if (!finalPath || finalPath === '-' || !hasAnySidecarFlag(args)) return;
   const baseNoExt = finalPath.replace(/\.[^.\\/]+$/, '');
@@ -444,7 +564,11 @@ async function writeCliSidecars(finalPath, media, args) {
       hasPremiumVideo: media.hasPremiumVideo,
       hasPremiumAudio: media.hasPremiumAudio,
     };
-    fs.writeFileSync(`${baseNoExt}.info.json`, JSON.stringify(dump, null, 2), 'utf8');
+    fs.writeFileSync(
+      `${baseNoExt}.info.json`,
+      JSON.stringify(dump, null, 2),
+      'utf8'
+    );
   }
   if (args.writeDescription && media.description) {
     fs.writeFileSync(`${baseNoExt}.description`, media.description, 'utf8');
@@ -472,11 +596,13 @@ function isAudioModeSelected(args) {
 
 function buildVideoOptions(args, log) {
   return {
+    ...buildAuthStreamOpts(args),
     format: args.formatExpr || undefined,
     quality: args.quality || undefined,
-    container: args.container && args.container !== 'auto'
-      ? args.container
-      : undefined,
+    container:
+      args.container && args.container !== 'auto'
+        ? args.container
+        : undefined,
     includeAudio: args.includeAudio ? undefined : false,
     audioTrack: args.audioTrack || undefined,
     preferPremium: args.preferPremium,
@@ -501,43 +627,51 @@ async function runAudioDownload(target, args, log) {
   if (args.audioFormat === 'm4a') {
     throw new Error('m4a audio-only unsupported; use webm/opus/ogg');
   }
+  const authOpts = buildAuthStreamOpts(args);
   const wantRemux = Boolean(
     args.remuxOggOpus ||
     args.audioFormat === 'opus' ||
     args.audioFormat === 'ogg'
   );
-  const ext = args.audioFormat === 'ogg'
-    ? 'ogg'
-    : args.audioFormat === 'webm'
-      ? 'webm'
-      : 'opus';
+  const ext =
+    args.audioFormat === 'ogg'
+      ? 'ogg'
+      : args.audioFormat === 'webm'
+        ? 'webm'
+        : 'opus';
 
   let outTarget = args.output;
   if (!outTarget || outTarget.includes('%(') || isDirPath(outTarget)) {
     const info = await getInfo(target, {
+      ...authOpts,
       itag: args.itag,
       guest: args.guest,
       speed: args.speed,
       preservePitch: args.preservePitch,
     });
+    const autoExt =
+      !args.audioFormat && info.container === 'mp4' ? 'm4a' : ext;
     const meta = {
       videoId: info.videoId,
       title: info.title,
       author: info.author,
-      ext,
+      ext: autoExt,
       itag: info.itag,
       audioItag: info.itag,
-      acodec: 'Opus',
+      acodec: autoExt === 'm4a' ? 'AAC' : 'Opus',
     };
     outTarget = resolveCliPath(outTarget, meta);
   }
   if (outTarget && outTarget !== '-') {
-    fs.mkdirSync(path.dirname(path.resolve(outTarget)), { recursive: true });
+    fs.mkdirSync(path.dirname(path.resolve(outTarget)), {
+      recursive: true,
+    });
   }
 
   log(`[ytdlm] Resolving SABR UMP audio for: ${target}`);
   const passPath = wantRemux ? null : outTarget;
   const res = await downloadAudio(target, passPath, {
+    ...authOpts,
     itag: args.itag,
     guest: args.guest,
     speed: args.speed,
@@ -546,7 +680,9 @@ async function runAudioDownload(target, args, log) {
       if (!args.quiet && outTarget !== '-') {
         const mb = (p.bytes / 1024 / 1024).toFixed(2);
         const mode = resInfoMode(p.itag);
-        process.stderr.write(`\r[ytdlm] [${mode}] ${p.percent}% (${mb} MB)`);
+        process.stderr.write(
+          `\r[ytdlm] [${mode}] ${p.percent}% (${mb} MB)`
+        );
       }
     },
   });
@@ -563,10 +699,13 @@ async function runAudioDownload(target, args, log) {
       ext,
       itag: res.info?.itag || 251,
     });
-    const remux = muxer.remuxWebmOpusToOggOpus(new Uint8Array(res.buffer), {
-      title: res.info?.title,
-      author: res.info?.author,
-    });
+    const remux = muxer.remuxWebmOpusToOggOpus(
+      new Uint8Array(res.buffer),
+      {
+        title: res.info?.title,
+        author: res.info?.author,
+      }
+    );
     if (remux.ok && remux.bytes) {
       finalBytes = Buffer.from(remux.bytes);
       log('[ytdlm] Remuxed WebM/Opus -> RFC 7845 Ogg Opus');
@@ -576,13 +715,18 @@ async function runAudioDownload(target, args, log) {
     if (finalPath === '-') {
       process.stdout.write(finalBytes);
     } else if (finalPath) {
-      fs.mkdirSync(path.dirname(path.resolve(finalPath)), { recursive: true });
+      fs.mkdirSync(path.dirname(path.resolve(finalPath)), {
+        recursive: true,
+      });
       fs.writeFileSync(finalPath, finalBytes);
     }
   }
 
   if (hasAnySidecarFlag(args) && finalPath && finalPath !== '-') {
-    const media = await resolveMediaFormats(target, { guest: args.guest });
+    const media = await resolveMediaFormats(target, {
+      ...authOpts,
+      guest: args.guest,
+    });
     await writeCliSidecars(finalPath, media, args);
   }
 
@@ -595,9 +739,12 @@ async function runAudioDownload(target, args, log) {
 async function runVideoDownload(target, args, log) {
   const outTarget = args.output || '.';
   log(`[ytdlm] Resolving video & audio for: ${target}`);
-  const res = await downloadVideo(target, outTarget, buildVideoOptions(args, log));
+  const res = await downloadVideo(
+    target,
+    outTarget,
+    buildVideoOptions(args, log)
+  );
   if (!args.quiet && outTarget !== '-') process.stderr.write('\n');
-
   const mb = (res.sizeBytes / 1024 / 1024).toFixed(2);
   const vTag = `${res.qualityLabel} ${res.videoFormat.codec}`;
   const aTag = res.audioFormat ? `+${res.audioFormat.codec}` : 'no-audio';
@@ -606,8 +753,13 @@ async function runVideoDownload(target, args, log) {
 }
 
 async function runGetOrSkip(target, args, log) {
-  const media = await resolveMediaFormats(target, { guest: args.guest });
-  const parsedExpr = args.formatExpr ? parseFormatExpression(args.formatExpr) : {};
+  const media = await resolveMediaFormats(target, {
+    ...buildAuthStreamOpts(args),
+    guest: args.guest,
+  });
+  const parsedExpr = args.formatExpr
+    ? parseFormatExpression(args.formatExpr)
+    : {};
   const audioMode = isAudioModeSelected(args);
   let meta;
 
@@ -618,13 +770,14 @@ async function runGetOrSkip(target, args, log) {
       audioItag: args.itag || parsedExpr.audioItag || 0,
       audioTrack: args.audioTrack || 'default',
     });
-    const ext = args.audioFormat === 'ogg'
-      ? 'ogg'
-      : args.audioFormat === 'webm'
-        ? 'webm'
-        : args.audioFormat === 'm4a'
-          ? 'm4a'
-          : 'opus';
+    const ext =
+      args.audioFormat === 'ogg'
+        ? 'ogg'
+        : args.audioFormat === 'webm'
+          ? 'webm'
+          : args.audioFormat === 'm4a'
+            ? 'm4a'
+            : 'opus';
     meta = {
       videoId: media.videoId,
       title: media.title,
@@ -636,12 +789,15 @@ async function runGetOrSkip(target, args, log) {
   } else {
     const vf = pickVideoFormat(media.videoFormats, {
       quality: args.quality || parsedExpr.quality || 'highest',
-      container: args.container !== 'auto'
-        ? args.container
-        : (parsedExpr.container || 'auto'),
+      container:
+        args.container !== 'auto'
+          ? args.container
+          : (parsedExpr.container || 'auto'),
       maxHeight: parsedExpr.maxHeight || 0,
       videoItag: parsedExpr.videoItag || 0,
-      includeAudio: args.includeAudio ? parsedExpr.includeAudio !== false : false,
+      includeAudio: args.includeAudio
+        ? parsedExpr.includeAudio !== false
+        : false,
       preferPremium: args.preferPremium,
     });
     const isWebm = String(vf?.mimeType || '').includes('webm');
@@ -719,6 +875,343 @@ async function runPlaylistCommand(target, args, log) {
   }
 }
 
+async function runProfileCommand(args, log) {
+  const sub = (args.positional[0] || 'list').toLowerCase();
+  const store = ytdlm.getDefaultProfileStore();
+  try {
+    if (sub === 'login') {
+      const profileId = args.id || args.positional[1] || undefined;
+      const pending = await store.startProfileLogin({
+        profileId,
+        label: args.label || undefined,
+        ownerUserId: args.owner || null,
+      });
+      const out = args.json ? log : msg => console.log(msg);
+      out('\n=== YouTube Profile OAuth Login ===');
+      out(`Profile ID  : ${pending.profileId}`);
+      out(`1. Open URL : ${pending.verificationUrl}`);
+      out(`2. Enter Code: ${pending.userCode}`);
+      out('Waiting for authorization...');
+      const profile = await store.completeProfileLogin(pending);
+      if (args.json) {
+        console.log(JSON.stringify(profile, null, 2));
+      } else if (!args.quiet) {
+        console.log(`Saved profile: ${profile.id} (${profile.status})`);
+      }
+      return;
+    }
+
+    if (sub === 'list') {
+      const list = await store.listProfiles(
+        args.owner ? { ownerUserId: args.owner } : {}
+      );
+      if (args.json) {
+        console.log(JSON.stringify(list, null, 2));
+      } else if (list.length === 0) {
+        console.log('No profiles stored.');
+      } else {
+        for (const p of list) {
+          const own = p.ownerUserId ? ` owner=${p.ownerUserId}` : '';
+          const cnt = `mapped=${p.mappedUsersCount ?? 0}`;
+          console.log(`${p.id} [${p.status}] ${cnt}${own} (${p.label})`);
+        }
+      }
+      return;
+    }
+
+    if (sub === 'delete' || sub === 'logout') {
+      let res;
+      if (args.owner) {
+        const pid = args.id || args.positional[1] || null;
+        res = await store.deleteOwnProfile(args.owner, pid);
+      } else {
+        const pid = args.id || args.positional[1];
+        if (!pid) {
+          throw new Error('Usage: ytdlm profile delete <profileId>');
+        }
+        res = await store.deleteProfile(pid);
+      }
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!args.quiet) {
+        const n = res.unmappedUsers ? res.unmappedUsers.length : 0;
+        console.log(`Deleted profile ${res.profileId} (unmapped=${n})`);
+      }
+      return;
+    }
+
+    if (sub === 'health') {
+      const pid = args.id || args.positional[1];
+      if (pid) {
+        const res = await store.checkProfileHealth(pid);
+        if (args.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          const tag = res.ok ? 'OK' : res.errorCode || 'ERROR';
+          console.log(`${res.profileId}: ${tag} (${res.status})`);
+        }
+        return;
+      }
+      const list = await store.listProfiles();
+      const results = [];
+      for (const p of list) {
+        results.push(await store.checkProfileHealth(p.id));
+      }
+      if (args.json) {
+        console.log(JSON.stringify(results, null, 2));
+      } else if (results.length === 0) {
+        console.log('No profiles stored.');
+      } else {
+        for (const r of results) {
+          const tag = r.ok ? 'OK' : r.errorCode || 'ERROR';
+          console.log(`${r.profileId}: ${tag} (${r.status})`);
+        }
+      }
+      return;
+    }
+
+    if (sub === 'rotate-key') {
+      if (args.positional.length > 1) {
+        throw new Error('Pass new key via YTDLM_NEW_MASTER_KEY env var');
+      }
+      const newKey = process.env.YTDLM_NEW_MASTER_KEY;
+      if (!newKey || !newKey.trim()) {
+        throw new Error('Set YTDLM_NEW_MASTER_KEY env var first');
+      }
+      const res = await store.rotateMasterKey(newKey.trim());
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!args.quiet) {
+        console.log(`Rotated key (${res.profilesReencrypted} profiles)`);
+      }
+      return;
+    }
+
+    throw new Error(`Unknown profile subcommand: ${sub}`);
+  } finally {
+    ytdlm.resetDefaultProfileStore();
+  }
+}
+
+async function runMapCommand(args) {
+  const sub = (args.positional[0] || 'list').toLowerCase();
+  const store = ytdlm.getDefaultProfileStore();
+  try {
+    if (sub === 'set') {
+      const userId = args.positional[1] || args.user;
+      const profileId = args.positional[2] || args.profile;
+      if (!userId || !profileId) {
+        throw new Error('Usage: ytdlm map set <userId> <profileId>');
+      }
+      const res = await store.mapUserToProfile(userId, profileId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!args.quiet) {
+        console.log(`Mapped ${res.userId} -> ${res.profileId}`);
+      }
+      return;
+    }
+
+    if (sub === 'get') {
+      const userId = args.positional[1] || args.user;
+      if (!userId) {
+        throw new Error('Usage: ytdlm map get <userId>');
+      }
+      const prof = await store.getUserProfile(userId);
+      if (args.json) {
+        console.log(JSON.stringify(prof, null, 2));
+      } else if (!prof) {
+        console.log(`No profile mapped for ${userId}`);
+      } else {
+        const lck = prof.locked ? ' [locked]' : '';
+        console.log(`${userId} -> ${prof.id}${lck} (${prof.status})`);
+      }
+      return;
+    }
+
+    if (sub === 'remove' || sub === 'unmap') {
+      const userId = args.positional[1] || args.user;
+      if (!userId) {
+        throw new Error('Usage: ytdlm map remove <userId>');
+      }
+      const res = await store.unmapUser(userId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!args.quiet) {
+        console.log(
+          res.unmapped
+            ? `Unmapped ${userId} (was ${res.profileId})`
+            : `No mapping found for ${userId}`
+        );
+      }
+      return;
+    }
+
+    if (sub === 'list') {
+      const [singleProfilePerUser, mappings] = await Promise.all([
+        store.getSingleProfileMode(),
+        store.listUserMappings(),
+      ]);
+      if (args.json) {
+        console.log(
+          JSON.stringify({ singleProfilePerUser, mappings }, null, 2)
+        );
+      } else {
+        const mode = singleProfilePerUser ? 'on' : 'off';
+        console.log(`Single-profile mode: ${mode}`);
+        if (mappings.length === 0) {
+          console.log('No user mappings.');
+        } else {
+          for (const m of mappings) {
+            const lck = m.locked ? ' [locked]' : '';
+            console.log(`${m.userId} -> ${m.profileId}${lck}`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (sub === 'lock') {
+      const userId = args.positional[1] || args.user;
+      const profileId = args.positional[2] || args.profile || null;
+      if (!userId) {
+        throw new Error('Usage: ytdlm map lock <userId> [profileId]');
+      }
+      const res = await store.lockUserProfile(userId, profileId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!args.quiet) {
+        console.log(`Locked ${res.userId} -> ${res.profileId}`);
+      }
+      return;
+    }
+
+    if (sub === 'unlock') {
+      const userId = args.positional[1] || args.user;
+      if (!userId) {
+        throw new Error('Usage: ytdlm map unlock <userId>');
+      }
+      const res = await store.unlockUserProfile(userId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!args.quiet) {
+        console.log(`Unlocked ${res.userId}`);
+      }
+      return;
+    }
+
+    if (sub === 'single-mode') {
+      const rawMode = (args.positional[1] || '').toLowerCase();
+      let enabled;
+      if (!rawMode) {
+        enabled = await store.getSingleProfileMode();
+      } else if (rawMode === 'on' || rawMode === '1' || rawMode === 'true') {
+        enabled = await store.setSingleProfileMode(true);
+      } else if (
+        rawMode === 'off' ||
+        rawMode === '0' ||
+        rawMode === 'false'
+      ) {
+        enabled = await store.setSingleProfileMode(false);
+      } else {
+        throw new Error('Usage: ytdlm map single-mode <on|off>');
+      }
+      if (args.json) {
+        console.log(
+          JSON.stringify({ singleProfilePerUser: enabled }, null, 2)
+        );
+      } else if (!args.quiet) {
+        console.log(`Single-profile mode: ${enabled ? 'on' : 'off'}`);
+      }
+      return;
+    }
+
+    throw new Error(`Unknown map subcommand: ${sub}`);
+  } finally {
+    ytdlm.resetDefaultProfileStore();
+  }
+}
+
+async function runQueueCommand(args, log) {
+  const sub = (args.positional[0] || '').toLowerCase();
+  const qTarget = args.positional.slice(1).join(' ').trim();
+  if (!sub || !qTarget) {
+    throw new Error('Usage: ytdlm queue <related|stream> <target>');
+  }
+
+  if (sub === 'related') {
+    const limit = Math.min(50, Math.max(1, args.limitSet ? args.limit : 20));
+    const res = await getRelatedVideos(qTarget, {
+      ...buildAuthStreamOpts(args),
+      limit,
+      personalized: args.personalized,
+      guest: args.guest,
+    });
+    if (args.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      for (const [idx, r] of res.items.entries()) {
+        const dur = r.durationText ? `(${r.durationText})` : '';
+        const by = r.author ? ` - ${r.author}` : '';
+        console.log(`${idx + 1}. [${r.videoId}] ${r.title} ${dur}${by}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === 'stream') {
+    const outPath = args.output || '-';
+    const queue = ytdlm.createAudioQueue({
+      autoQueue: args.autoQueue !== undefined ? args.autoQueue : true,
+      maxSize: args.maxSize !== null ? args.maxSize : 0,
+      personalized: args.personalized,
+      userId: args.user || null,
+      profileId: args.profile || null,
+      tracks: [qTarget],
+    });
+    const qStream = ytdlm.streamQueue(queue, {
+      itag: args.itag,
+      guest: args.guest,
+      speed: args.speed,
+      preservePitch: args.preservePitch,
+      smooth: args.smooth,
+      webmOnly: args.webmOnly,
+    });
+    qStream.on('trackStart', ctx => {
+      const kbps = Math.round((ctx.bitrate || 0) / 1000);
+      const tag = `itag=${ctx.itag}, ~${kbps}kbps`;
+      log(`[ytdlm] [queue:${ctx.mode}] "${ctx.title}" (${tag})`);
+    });
+    qStream.on('trackSkipped', ev => {
+      const id = ev.videoId || ev.target || 'track';
+      log(`[ytdlm] Skipped [${ev.code}] ${id}`);
+    });
+    await pipeStreamToTarget(qStream, outPath, args);
+    return;
+  }
+
+  throw new Error(`Unknown queue subcommand: ${sub}`);
+}
+
+async function runWatchLiveCommand(target, args, log) {
+  const outPath = args.output || '-';
+  const live = ytdlm.watchLive(target, {
+    ...buildAuthStreamOpts(args),
+    itag: args.itag,
+    guest: args.guest,
+    smooth: args.smooth,
+  });
+  if (typeof live.getInfo === 'function') {
+    live.getInfo().catch(() => {});
+  }
+  live.once('info', ctx => {
+    const kbps = Math.round((ctx.bitrate || 0) / 1000);
+    const tag = `itag=${ctx.itag}, ~${kbps}kbps`;
+    log(`[ytdlm] [LIVE ${ctx.mode}] "${ctx.title}" (${tag})`);
+  });
+  await pipeStreamToTarget(live, outPath, args);
+}
+
 async function main() {
   let args;
   try {
@@ -741,6 +1234,21 @@ async function main() {
   };
 
   try {
+    if (args.command === 'profile') {
+      await runProfileCommand(args, log);
+      return;
+    }
+
+    if (args.command === 'map') {
+      await runMapCommand(args);
+      return;
+    }
+
+    if (args.command === 'queue') {
+      await runQueueCommand(args, log);
+      return;
+    }
+
     if (args.command === 'auth') {
       const sub = (args.positional[0] || 'status').toLowerCase();
       if (sub === 'logout' || sub === 'clear') {
@@ -751,14 +1259,21 @@ async function main() {
       if (sub === 'status') {
         const stored = auth.loadStoredAuth();
         if (!stored || !stored.access_token) {
-          console.log(JSON.stringify({ authenticated: false, mode: 'TV_GUEST_SABR_251' }, null, 2));
+          console.log(
+            JSON.stringify(
+              { authenticated: false, mode: 'TV_GUEST_SABR_251' },
+              null,
+              2
+            )
+          );
         } else {
+          const exp = new Date(stored.expires_at || 0).toISOString();
           console.log(
             JSON.stringify(
               {
                 authenticated: true,
                 mode: 'TV_PREMIUM_SABR_774',
-                expiresAt: new Date(stored.expires_at || 0).toISOString(),
+                expiresAt: exp,
               },
               null,
               2
@@ -773,7 +1288,11 @@ async function main() {
         console.log(`1. Open URL : ${dc.verification_url}`);
         console.log(`2. Enter Code: ${dc.user_code}`);
         console.log('Waiting for authorization...');
-        await auth.pollTvDeviceToken(dc.device_code, dc.interval || 5, dc.expires_in || 300);
+        await auth.pollTvDeviceToken(
+          dc.device_code,
+          dc.interval || 5,
+          dc.expires_in || 300
+        );
         console.log('Login ok! Saved to ~/.ytdlm/auth.json');
         return;
       }
@@ -787,6 +1306,8 @@ async function main() {
       const srv = await startServer(srvOpts);
       log(`[ytdlm] Server listening on ${srv.url}`);
       log(`  - Stream   : ${srv.url}/stream?v=aqz-KE-bpKQ`);
+      log(`  - WatchLive: ${srv.url}/watchlive?v=<live_id>`);
+      log(`  - Related  : ${srv.url}/related?v=aqz-KE-bpKQ`);
       log(`  - Info     : ${srv.url}/info?v=aqz-KE-bpKQ`);
       log(`  - Formats  : ${srv.url}/formats?v=aqz-KE-bpKQ`);
       log(`  - Playlist : ${srv.url}/playlist?list=<id>`);
@@ -801,8 +1322,15 @@ async function main() {
       process.exit(1);
     }
 
+    if (args.command === 'watchlive') {
+      await runWatchLiveCommand(target, args, log);
+      return;
+    }
+
     if (args.command === 'search') {
-      const lim = args.limitSet ? args.limit : (args.maxDownloads || args.limit);
+      const lim = args.limitSet
+        ? args.limit
+        : (args.maxDownloads || args.limit);
       const results = await searchVideos(target, lim);
       if (args.json) {
         console.log(JSON.stringify(results, null, 2));
@@ -816,7 +1344,10 @@ async function main() {
     }
 
     if (args.listFormats || args.command === 'formats') {
-      const info = await listFormats(target, { guest: args.guest });
+      const info = await listFormats(target, {
+        ...buildAuthStreamOpts(args),
+        guest: args.guest,
+      });
       if (args.json) {
         console.log(JSON.stringify(info, null, 2));
       } else {
@@ -832,6 +1363,7 @@ async function main() {
 
     if (args.command === 'subs') {
       const subOpts = {
+        ...buildAuthStreamOpts(args),
         langs: args.subLangs || undefined,
         includeAuto: Boolean(args.writeAutoSubs),
         format: args.subFormat || 'srt',
@@ -854,7 +1386,10 @@ async function main() {
         await writeSubsStdout(null);
         return;
       }
-      const media = await resolveMediaFormats(target, { guest: args.guest });
+      const media = await resolveMediaFormats(target, {
+        ...buildAuthStreamOpts(args),
+        guest: args.guest,
+      });
       const basePath = resolveCliPath(args.output, {
         videoId: media.videoId,
         title: media.title,
@@ -892,11 +1427,13 @@ async function main() {
 
     if (args.command === 'info') {
       const info = await getInfo(target, {
+        ...buildAuthStreamOpts(args),
         itag: args.itag,
         guest: args.guest,
         speed: args.speed,
         preservePitch: args.preservePitch,
       });
+      const isMp4 = info.container === 'mp4';
       const ytDlpCompat = {
         id: info.videoId,
         videoId: info.videoId,
@@ -910,12 +1447,14 @@ async function main() {
         thumbnail: info.thumbnail,
         format_id: String(info.itag),
         itag: info.itag,
-        ext: 'opus',
-        acodec: 'opus',
+        container: info.container || 'webm',
+        ext: isMp4 ? 'm4a' : 'opus',
+        acodec: isMp4 ? 'aac' : 'opus',
         abr: Math.round((info.bitrate || 135000) / 1000),
         asr: info.sampleRate,
         audio_channels: info.channels,
         isGuest: info.isGuest,
+        profileId: info.profileId || null,
         mode: info.mode,
         speed: info.speed,
         preservePitch: info.preservePitch,
@@ -929,18 +1468,22 @@ async function main() {
     if (args.command === 'stream') {
       const outPath = args.output || '-';
       const liveStream = streamAudio(target, {
+        ...buildAuthStreamOpts(args),
         itag: args.itag,
         guest: args.guest,
         startTimeMs: args.startMs,
         loop: args.loop,
         speed: args.speed,
         preservePitch: args.preservePitch,
+        smooth: args.smooth,
         onProgress(p) {
           if (!args.quiet && outPath !== '-') {
             const kb = (p.bytes / 1024).toFixed(0);
             const spd = liveStream.speed || 1;
             const stat = `${p.percent}% (${kb} KB)`;
-            process.stderr.write(`\r[ytdlm] ${p.itag} (${spd}x): ${stat}`);
+            process.stderr.write(
+              `\r[ytdlm] ${p.itag} (${spd}x): ${stat}`
+            );
           }
         },
       });
@@ -956,31 +1499,7 @@ async function main() {
         log(`[ytdlm] [${ctx.mode}] "${ctx.title}" (${meta}, ${spd})`);
       });
 
-      await new Promise((resolve, reject) => {
-        liveStream.on('error', reject);
-        if (outPath === '-') {
-          process.stdout.on('error', err => {
-            if (err.code === 'EPIPE') {
-              liveStream.destroy();
-              resolve();
-            } else {
-              reject(err);
-            }
-          });
-          liveStream.on('end', resolve);
-          liveStream.pipe(process.stdout);
-        } else {
-          const resolvedOut = path.resolve(outPath);
-          fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-          const fileStream = fs.createWriteStream(resolvedOut);
-          fileStream.on('error', reject);
-          fileStream.on('finish', () => {
-            if (!args.quiet) process.stderr.write('\n');
-            resolve();
-          });
-          liveStream.pipe(fileStream);
-        }
-      });
+      await pipeStreamToTarget(liveStream, outPath, args);
       return;
     }
 
@@ -1013,13 +1532,23 @@ async function main() {
       return;
     }
   } catch (err) {
-    process.stderr.write(`\n[ytdlm error] ${err.message || err}\n`);
+    const isStructured =
+      err &&
+      typeof err.code === 'string' &&
+      (err.name === 'PlayabilityError' ||
+        err.name === 'ProfileStoreError');
+    const prefix = isStructured ? `[${err.code}] ` : '';
+    process.stderr.write(
+      `\n[ytdlm error] ${prefix}${err.message || err}\n`
+    );
     process.exit(1);
   }
 }
 
 function resInfoMode(itag) {
-  return itag === 774 ? 'TV_PREMIUM_774' : `TV_GUEST_${itag}`;
+  if (itag === 774) return 'TV_PREMIUM_774';
+  if (itag === 141) return 'TV_PREMIUM_141';
+  return `TV_GUEST_${itag}`;
 }
 
 if (require.main === module) {

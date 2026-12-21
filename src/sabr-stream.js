@@ -19,30 +19,79 @@ const {
   WebmClusterAssembler,
 } = require('./webm');
 const { decipherSabrUrl } = require('./decipher');
-const { resolveSabrContext, sanitizeFilename } = require('./innertube');
+const {
+  resolveSabrContext,
+  sanitizeFilename,
+  PlayabilityError,
+  extractVideoId,
+} = require('./innertube');
 const { fetchValidated, readResponseBytes } = require('./http-safe');
+const { pipeSmooth } = require('./smooth-stream');
 
 const SABR_FETCH_TIMEOUT_MS = 20000;
 const MAX_SABR_REDIRECTS = 10;
 const MAX_SABR_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_SABR_LOOPS = 2000;
+const MAX_MP4_SEEN_SEQS = 64;
+const DEFAULT_MAX_CONSECUTIVE_SKIPS = 15;
+
+function normalizeSmoothOptions(smooth, speed) {
+  if (!smooth) return null;
+  if (smooth === true) {
+    return speed !== undefined ? { speed } : {};
+  }
+  if (typeof smooth === 'object') {
+    return speed !== undefined && smooth.speed === undefined
+      ? { speed, ...smooth }
+      : { ...smooth };
+  }
+  return {};
+}
+
+function buildResolveOptions(options, extra = null) {
+  const src = options && typeof options === 'object' ? options : {};
+  const out = { ...src };
+  if (src.profileId !== undefined) out.profileId = src.profileId;
+  if (src.userId !== undefined) out.userId = src.userId;
+  if (src.profileStore !== undefined) {
+    out.profileStore = src.profileStore;
+  }
+  if (src.webmOnly !== undefined) out.webmOnly = src.webmOnly;
+  if (extra) Object.assign(out, extra);
+  return out;
+}
+
+function sortMp4Segments(segments) {
+  return segments.slice().sort((a, b) => {
+    if (Boolean(a.isInit) !== Boolean(b.isInit)) {
+      return a.isInit ? -1 : 1;
+    }
+    return (a.seq || 0) - (b.seq || 0);
+  });
+}
 
 /**
- * Creates a real-time Node.js Readable stream of WebM/Opus audio from YouTube SABR UMP.
- * Starts emitting the patched WebM Init Segment + Clusters within ~300-500ms without
- * waiting for the whole file to download. Ideal for piping into FFmpeg, @discordjs/voice,
- * Lavaplayer, discord.py, or Songbird (Rust).
+ * Creates a real-time Node.js Readable stream of WebM/Opus or
+ * fMP4/AAC audio from YouTube SABR UMP. Starts emitting the
+ * init segment and media packets within ~300-500ms without
+ * waiting for the whole file to download. Ideal for piping into
+ * FFmpeg, media players, audio engines, or streaming pipelines.
  *
- * @param {string} videoIdOrQuery - YouTube URL, 11-char videoId, or search query
+ * @param {string} videoIdOrQuery - URL, videoId, or search query
  * @param {object} [options]
- * @param {number|string} [options.itag] - 251 (Guest Opus), 774 (Premium HQ Opus), or 'auto'
- * @param {boolean} [options.guest] - Force anonymous Guest session (no tokens/cookies)
- * @param {string} [options.accessToken] - Optional TV OAuth access token for ITAG 774
- * @param {number} [options.startTimeMs] - Optional start time offset in milliseconds (default 0)
- * @param {number|string} [options.speed=1.0] - Playback speed float from 0.10 to 4.00 (supports "0,10".."4.00")
- * @param {boolean} [options.preservePitch=true] - Keep original pitch (true) or use pure zero-chopping tape resampling (false)
- * @param {number} [options.highWaterMark] - Stream buffer highWaterMark (default 512 KB)
- * @param {Function} [options.onProgress] - Callback ({ bufferedMs, durationMs, percent, bytes })
+ * @param {number|string} [options.itag] - 251, 774, 141, 140, or auto
+ * @param {boolean} [options.guest] - Force anonymous Guest session
+ * @param {string} [options.accessToken] - Optional TV OAuth token
+ * @param {string} [options.profileId] - Optional stored profile ID
+ * @param {string} [options.userId] - Optional mapped user ID
+ * @param {object} [options.profileStore] - Optional ProfileStore instance
+ * @param {boolean} [options.webmOnly] - Restrict selection to WebM Opus
+ * @param {boolean|object} [options.smooth] - Opt-in SmoothStreamPacer
+ * @param {number} [options.startTimeMs] - Start offset in ms (default 0)
+ * @param {number|string} [options.speed=1.0] - Playback speed 0.10..4.00
+ * @param {boolean} [options.preservePitch=true] - Keep original pitch
+ * @param {number} [options.highWaterMark] - Buffer HWM (default 512 KB)
+ * @param {Function} [options.onProgress] - Progress callback
  * @returns {Readable & { getInfo: () => Promise<object>, speed: number, preservePitch: boolean, atempoFilter: string }}
  */
 function createSabrAudioStream(videoIdOrQuery, options = {}) {
@@ -105,6 +154,12 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   let emittedInit = false;
   let emittedBytes = 0;
 
+  // fMP4 streaming state (used only when ctx.container === 'mp4')
+  let lastEmittedSeq = 0;
+  const seenMp4Seqs = new Set();
+  let emittedMp4Segments = 0;
+  let mp4MaxEndMs = 0;
+
   const startOffsetMs = Math.max(
     0,
     Number(options.startTimeMs !== undefined ? options.startTimeMs : (Number(options.startSec) || 0) * 1000) || 0
@@ -147,16 +202,20 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   async function refreshSabrSession() {
     if (!session || aborted) return false;
     try {
-      const ctx = await resolveSabrContext(session.videoId, {
-        ...options,
-        itag: session.targetItag,
-        forceRefresh: true,
-      });
+      const ctx = await resolveSabrContext(
+        session.videoId,
+        buildResolveOptions(options, {
+          itag: session.targetItag,
+          forceRefresh: true,
+        })
+      );
       const ustreamerBytes = pbDecodeBase64ToU8(ctx.ustreamerConfig);
       if (!ustreamerBytes || ustreamerBytes.length < 16) return false;
       if (!isAllowedSabrRedirectUrl(ctx.sabrUrl)) return false;
       const nextUrl = await decipherSabrUrl(ctx.sabrUrl);
       if (!isAllowedSabrRedirectUrl(nextUrl)) return false;
+      session.ctx = ctx;
+      session.isMp4 = ctx.container === 'mp4';
       session.ustreamerBytes = ustreamerBytes;
       session.fmtMsg = buildFormatIdMsg(ctx.itag, ctx.format.lastModified, ctx.format.xtags);
       session.clientInfoMsg = buildClientInfoMsg(ctx.clientVersion);
@@ -164,6 +223,7 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       session.playbackCookie = null;
       session.errorCount = 0;
       session.emptyCount = 0;
+      session.dupCount = 0;
       session.redirectCount = 0;
       session.refreshCount = (session.refreshCount || 0) + 1;
       return true;
@@ -174,7 +234,10 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
 
   async function initSession() {
     try {
-      const ctx = await resolveSabrContext(videoIdOrQuery, options);
+      const ctx = await resolveSabrContext(
+        videoIdOrQuery,
+        buildResolveOptions(options)
+      );
       if (aborted) return;
 
       const ustreamerBytes = pbDecodeBase64ToU8(ctx.ustreamerConfig);
@@ -197,6 +260,7 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         ctx,
         videoId: ctx.videoId,
         targetItag: ctx.itag,
+        isMp4: ctx.container === 'mp4',
         durationMs: ctx.durationMs,
         ustreamerBytes,
         fmtMsg,
@@ -211,6 +275,7 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         lastMissingMs: undefined,
         errorCount: 0,
         emptyCount: 0,
+        dupCount: 0,
         redirectCount: 0,
         refreshCount: 0,
         abortCtrl: null,
@@ -240,6 +305,16 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
 
     if (!session.hasInit) {
       targetMs = 0;
+    } else if (session.isMp4) {
+      targetMs = Math.max(startOffsetMs, session.nextTargetMs || 0);
+      if (
+        durMs > 0 &&
+        emittedMp4Segments > 0 &&
+        (targetMs >= durMs - 200 || mp4MaxEndMs >= durMs - 200)
+      ) {
+        finishStream();
+        return;
+      }
     } else {
       const missingMs = assembler.getNextMissingTimeMs(durMs);
       if (missingMs === null && durMs > 0 && assembler.clustersCount > 0) {
@@ -315,7 +390,9 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       const buf = await readResponseBytes(resp, MAX_SABR_RESPONSE_BYTES);
       if (aborted) return;
 
-      const demuxed = demuxUmp(buf, session.targetItag);
+      const demuxed = session.isMp4
+        ? demuxUmp(buf, session.targetItag, true)
+        : demuxUmp(buf, session.targetItag);
       if (demuxed.nextPlaybackCookie) {
         session.playbackCookie = demuxed.nextPlaybackCookie;
       }
@@ -354,14 +431,25 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
           return;
         }
         session.emptyCount = (session.emptyCount || 0) + 1;
-        assembler.flush();
-        if (
-          session.hasInit &&
-          assembler.clustersCount > 0 &&
-          (session.emptyCount >= 2 || targetMs > 5000)
-        ) {
-          finishStream();
-          return;
+        if (session.isMp4) {
+          if (
+            session.hasInit &&
+            emittedMp4Segments > 0 &&
+            (session.emptyCount >= 2 || targetMs > 5000)
+          ) {
+            finishStream();
+            return;
+          }
+        } else {
+          assembler.flush();
+          if (
+            session.hasInit &&
+            assembler.clustersCount > 0 &&
+            (session.emptyCount >= 2 || targetMs > 5000)
+          ) {
+            finishStream();
+            return;
+          }
         }
         if (session.emptyCount >= 5) {
           throw new Error(`Empty SABR response for ${session.videoId}`);
@@ -370,6 +458,105 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
           setTimeout(pump, 150);
         }
         return;
+      } else if (session.isMp4) {
+        session.errorCount = 0;
+        session.emptyCount = 0;
+        session.redirectCount = 0;
+        let gotNewInit = false;
+        let newSegs = 0;
+        const ordered = sortMp4Segments(demuxed.segments);
+        for (const seg of ordered) {
+          if (aborted) break;
+          if (seg.isInit) {
+            session.hasInit = true;
+            if (!emittedInit) {
+              emittedInit = true;
+              gotNewInit = true;
+              const initBuf = Buffer.from(seg.data);
+              emittedBytes += initBuf.length;
+              if (!stream.push(initBuf)) {
+                pausedByBackpressure = true;
+              }
+            }
+          } else {
+            const segEndMs = (seg.startMs || 0) + (seg.durMs || 0);
+            if (
+              startOffsetMs > 0 &&
+              segEndMs > 0 &&
+              segEndMs <= startOffsetMs
+            ) {
+              session.nextTargetMs = Math.max(
+                session.nextTargetMs || 0,
+                startOffsetMs,
+                segEndMs + 20
+              );
+              continue;
+            }
+            const seq = Number(seg.seq) || 0;
+            if (seq > 0) {
+              if (seq <= lastEmittedSeq || seenMp4Seqs.has(seq)) {
+                continue;
+              }
+              lastEmittedSeq = seq;
+              seenMp4Seqs.add(seq);
+              while (seenMp4Seqs.size > MAX_MP4_SEEN_SEQS) {
+                const oldSeq = seenMp4Seqs.values().next().value;
+                seenMp4Seqs.delete(oldSeq);
+              }
+            }
+            const segBuf = Buffer.from(seg.data);
+            emittedBytes += segBuf.length;
+            emittedMp4Segments++;
+            newSegs++;
+            if (!stream.push(segBuf)) {
+              pausedByBackpressure = true;
+            }
+            if (segEndMs > 0) {
+              mp4MaxEndMs = Math.max(mp4MaxEndMs, segEndMs);
+              session.nextTargetMs = Math.max(
+                session.nextTargetMs || 0,
+                segEndMs + 20
+              );
+            } else {
+              session.nextTargetMs = Math.max(
+                session.nextTargetMs || 0,
+                targetMs + 5000
+              );
+            }
+            if (typeof options.onProgress === 'function' && session) {
+              const curMs = mp4MaxEndMs || session.nextTargetMs;
+              const bMs = durMs > 0 ? Math.min(durMs, curMs) : curMs;
+              const pct =
+                durMs > 0
+                  ? Math.min(100, Math.round((bMs / durMs) * 100))
+                  : 0;
+              options.onProgress({
+                bufferedMs: bMs,
+                durationMs: durMs,
+                percent: pct,
+                bytes: emittedBytes,
+                itag: session.targetItag,
+              });
+            }
+          }
+        }
+        if (newSegs > 0 || gotNewInit) {
+          session.dupCount = 0;
+        } else {
+          session.dupCount = (session.dupCount || 0) + 1;
+          session.nextTargetMs = Math.max(
+            session.nextTargetMs || 0,
+            targetMs + 2500
+          );
+          if (
+            emittedMp4Segments > 0 &&
+            ((durMs > 0 && mp4MaxEndMs >= durMs - 1500) ||
+              session.dupCount >= 3)
+          ) {
+            finishStream();
+            return;
+          }
+        }
       } else {
         session.errorCount = 0;
         session.emptyCount = 0;
@@ -426,15 +613,25 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   function finishStream() {
     if (!session || session.reachedEof || aborted) return;
     session.reachedEof = true;
-    assembler.flush();
+    if (!session.isMp4) {
+      assembler.flush();
+    }
     if (options.loop && !aborted) {
-      // Infinite 24/7 loop mode on the same stream: reset timecode tracking and continue
-      lastEmittedTc = -1;
-      assembler.clusterSizes.clear();
-      assembler.clusterDurations.clear();
-      assembler.totalClusterDurationMs = 0;
-      assembler.maxTimecode = 0;
-      assembler.maxEndTimeMs = 0;
+      // Infinite 24/7 loop mode on the same stream
+      if (session.isMp4) {
+        lastEmittedSeq = 0;
+        seenMp4Seqs.clear();
+        emittedMp4Segments = 0;
+        mp4MaxEndMs = 0;
+        session.dupCount = 0;
+      } else {
+        lastEmittedTc = -1;
+        assembler.clusterSizes.clear();
+        assembler.clusterDurations.clear();
+        assembler.totalClusterDurationMs = 0;
+        assembler.maxTimecode = 0;
+        assembler.maxEndTimeMs = 0;
+      }
       session.reachedEof = false;
       session.nextTargetMs = startOffsetMs;
       session.lastMissingMs = undefined;
@@ -448,16 +645,26 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   }
 
   initSession();
+  if (options.smooth) {
+    return pipeSmooth(
+      stream,
+      normalizeSmoothOptions(options.smooth, speed)
+    );
+  }
   return stream;
 }
 
 /**
- * Downloads the full YouTube SABR UMP audio stream, patches the WebM Duration,
- * builds a 56-byte SeekHead and convergent multi-pass Cues index table, and
- * writes a 100% seekable `.opus` file (or returns the Buffer).
+ * Downloads the full YouTube SABR UMP audio stream. For WebM/Opus,
+ * patches the Duration, builds a SeekHead and Cues index, and writes
+ * a seekable .opus file. For fMP4/AAC (141/140/139), assembles the
+ * init + media segments in sequence order and writes a .m4a file.
  */
 async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}) {
-  const ctx = await resolveSabrContext(videoIdOrQuery, options);
+  const ctx = await resolveSabrContext(
+    videoIdOrQuery,
+    buildResolveOptions(options)
+  );
   const ustreamerBytes = pbDecodeBase64ToU8(ctx.ustreamerConfig);
   if (!ustreamerBytes || ustreamerBytes.length < 16) {
     throw new Error('Invalid ustreamerConfig bytes in SABR context');
@@ -473,7 +680,29 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     throw new Error('Blocked SABR URL');
   }
 
-  const assembler = new WebmClusterAssembler();
+  const isMp4 = ctx.container === 'mp4';
+  const assembler = isMp4 ? null : new WebmClusterAssembler();
+  let mp4Init = null;
+  const segBySeq = isMp4 ? new Map() : null;
+  let mp4TotalBytes = 0;
+  let mp4MaxSeq = 0;
+  let mp4MaxContigSeq = 0;
+  let mp4ContigEndMs = 0;
+  let mp4DupCount = 0;
+  let mp4ProbeOffsetMs = 0;
+
+  const updateMp4Contiguous = () => {
+    let s = 1;
+    let endMs = 0;
+    while (segBySeq.has(s)) {
+      const it = segBySeq.get(s);
+      endMs = Math.max(endMs, (it.startMs || 0) + (it.durMs || 0));
+      s++;
+    }
+    mp4MaxContigSeq = s - 1;
+    mp4ContigEndMs = endMs;
+  };
+
   const session = {
     videoId: ctx.videoId,
     targetItag: ctx.itag,
@@ -498,6 +727,34 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     let targetMs = 0;
     if (!session.hasInit) {
       targetMs = 0;
+    } else if (isMp4) {
+      const hasGap = mp4MaxSeq > mp4MaxContigSeq;
+      if (
+        durMs > 0 &&
+        mp4ContigEndMs >= durMs - 250 &&
+        !hasGap &&
+        segBySeq.size > 0
+      ) {
+        completed = true;
+        break;
+      }
+      if (hasGap) {
+        targetMs = mp4ContigEndMs + mp4ProbeOffsetMs + 20;
+      } else {
+        targetMs =
+          Math.max(mp4ContigEndMs + 20, session.nextTargetMs || 0) +
+          mp4ProbeOffsetMs;
+      }
+      if (
+        durMs > 0 &&
+        targetMs >= durMs - 200 &&
+        !hasGap &&
+        mp4ContigEndMs >= durMs - 500 &&
+        segBySeq.size > 0
+      ) {
+        completed = true;
+        break;
+      }
     } else {
       const missingMs = assembler.getNextMissingTimeMs(durMs);
       if (missingMs === null && durMs > 0 && assembler.clusters.size > 0) {
@@ -563,7 +820,9 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
       throw err;
     }
 
-    const demuxed = demuxUmp(buf, session.targetItag);
+    const demuxed = isMp4
+      ? demuxUmp(buf, session.targetItag, true)
+      : demuxUmp(buf, session.targetItag);
 
     if (demuxed.nextPlaybackCookie) {
       session.playbackCookie = demuxed.nextPlaybackCookie;
@@ -590,6 +849,27 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
         continue;
       }
       session.emptyCount = (session.emptyCount || 0) + 1;
+      if (isMp4) {
+        const hasGap = mp4MaxSeq > mp4MaxContigSeq;
+        const nearEnd =
+          durMs > 0 && mp4ContigEndMs >= durMs - 2000 && !hasGap;
+        if (
+          session.hasInit &&
+          segBySeq.size > 0 &&
+          ((session.emptyCount >= 2 && !hasGap) ||
+            session.emptyCount >= 3 ||
+            nearEnd)
+        ) {
+          completed = true;
+          break;
+        }
+        if (session.emptyCount >= 5) {
+          throw new Error(`Empty SABR response for ${ctx.videoId}`);
+        }
+        mp4ProbeOffsetMs += 2000;
+        await new Promise(r => setTimeout(r, 150));
+        continue;
+      }
       assembler.flush();
       if (
         session.hasInit &&
@@ -609,6 +889,71 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     session.errorCount = 0;
     session.emptyCount = 0;
     session.redirectCount = 0;
+
+    if (isMp4) {
+      let newSegs = 0;
+      let gotInit = false;
+      for (const seg of demuxed.segments) {
+        if (seg.isInit) {
+          if (!mp4Init) gotInit = true;
+          mp4Init = seg.data;
+          session.hasInit = true;
+        } else {
+          const seqKey = seg.seq > 0 ? seg.seq : segBySeq.size + 1;
+          if (seqKey > mp4MaxSeq) mp4MaxSeq = seqKey;
+          if (!segBySeq.has(seqKey)) {
+            segBySeq.set(seqKey, seg);
+            mp4TotalBytes += seg.data.length;
+            newSegs++;
+          }
+          const segEnd = (seg.startMs || 0) + (seg.durMs || 0);
+          if (segEnd > 0) {
+            session.nextTargetMs = Math.max(
+              session.nextTargetMs || 0,
+              segEnd + 20
+            );
+          } else {
+            session.nextTargetMs = Math.max(
+              session.nextTargetMs || 0,
+              targetMs + 5000
+            );
+          }
+        }
+      }
+      updateMp4Contiguous();
+
+      if (typeof options.onProgress === 'function') {
+        const bMs =
+          durMs > 0 ? Math.min(durMs, mp4ContigEndMs) : mp4ContigEndMs;
+        const pct =
+          durMs > 0 ? Math.min(100, Math.round((bMs / durMs) * 100)) : 0;
+        options.onProgress({
+          bufferedMs: bMs,
+          durationMs: durMs,
+          percent: pct,
+          bytes: mp4TotalBytes + (mp4Init ? mp4Init.length : 0),
+          itag: ctx.itag,
+        });
+      }
+
+      if (newSegs > 0 || gotInit) {
+        mp4DupCount = 0;
+        mp4ProbeOffsetMs = 0;
+      } else if (session.hasInit && segBySeq.size > 0) {
+        mp4DupCount++;
+        mp4ProbeOffsetMs += 2000;
+        const hasGap = mp4MaxSeq > mp4MaxContigSeq;
+        if (
+          (durMs > 0 && mp4ContigEndMs >= durMs - 1500 && !hasGap) ||
+          mp4DupCount >= 3
+        ) {
+          completed = true;
+          break;
+        }
+      }
+      continue;
+    }
+
     for (const seg of demuxed.segments) {
       if (seg.isInit) {
         session.hasInit = true;
@@ -641,30 +986,53 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     throw new Error('SABR download exceeded max iterations');
   }
 
-  assembler.flush();
   const speed = normalizePlaybackSpeed(options.speed);
   const preservePitch = options.preservePitch !== false;
   const atempoFilter = buildAtempoFilter(speed, { preservePitch });
 
-  const built = buildSeekableWebmFile(
-    assembler.initSegment,
-    assembler.clusters,
-    assembler.clusterDurations,
-    durMs,
-    speed
-  );
-  if (!built || !built.buffer) {
-    throw new Error('Failed to assemble WebM audio from SABR UMP');
+  let finalBuffer;
+  let effectiveDurationMs;
+  let clustersCount;
+
+  if (isMp4) {
+    if (!mp4Init || segBySeq.size === 0) {
+      throw new Error('Failed to assemble MP4 audio from SABR UMP');
+    }
+    const orderedSeqs = Array.from(segBySeq.keys()).sort(
+      (a, b) => a - b
+    );
+    const parts = [Buffer.from(mp4Init)];
+    for (const k of orderedSeqs) {
+      parts.push(Buffer.from(segBySeq.get(k).data));
+    }
+    finalBuffer = Buffer.concat(parts);
+    effectiveDurationMs = Math.round((durMs || mp4ContigEndMs) / speed);
+    clustersCount = orderedSeqs.length;
+  } else {
+    assembler.flush();
+    const built = buildSeekableWebmFile(
+      assembler.initSegment,
+      assembler.clusters,
+      assembler.clusterDurations,
+      durMs,
+      speed
+    );
+    if (!built || !built.buffer) {
+      throw new Error('Failed to assemble WebM audio from SABR UMP');
+    }
+    finalBuffer = built.buffer;
+    effectiveDurationMs = built.durationMs;
+    clustersCount = built.clustersCount;
   }
 
   ctx.speed = speed;
   ctx.preservePitch = preservePitch;
   ctx.atempoFilter = atempoFilter;
-  ctx.effectiveDurationMs = built.durationMs;
+  ctx.effectiveDurationMs = effectiveDurationMs;
 
   let finalPath = outputPath;
   if (finalPath === '-') {
-    process.stdout.write(built.buffer);
+    process.stdout.write(finalBuffer);
   } else if (finalPath) {
     const endsWithSep =
       finalPath.endsWith('/') || finalPath.endsWith('\\');
@@ -675,35 +1043,41 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
       fs.mkdirSync(finalPath, { recursive: true });
       finalPath = path.join(
         finalPath,
-        sanitizeFilename(ctx.title, ctx.author, ctx.itag)
+        isMp4
+          ? sanitizeFilename(ctx.title, ctx.author, ctx.itag, 'm4a')
+          : sanitizeFilename(ctx.title, ctx.author, ctx.itag)
       );
     }
     fs.mkdirSync(path.dirname(path.resolve(finalPath)), { recursive: true });
-    fs.writeFileSync(finalPath, built.buffer);
+    fs.writeFileSync(finalPath, finalBuffer);
   }
 
   return {
     info: ctx,
-    buffer: built.buffer,
+    buffer: finalBuffer,
     outputPath: finalPath,
-    durationMs: built.durationMs,
+    durationMs: effectiveDurationMs,
     sourceDurationMs: durMs,
     speed,
     atempoFilter,
-    clustersCount: built.clustersCount,
-    sizeBytes: built.buffer.length,
+    clustersCount,
+    sizeBytes: finalBuffer.length,
   };
 }
 
 /**
- * Creates a continuous 24/7 multi-track audio stream from a playlist array or an async track provider function.
- * Automatically transitions from one track to the next without closing the output stream.
+ * Creates a continuous 24/7 multi-track audio stream from a
+ * playlist array or an async track provider function. Automatically
+ * skips unplayable tracks (emitting trackSkipped) and transitions
+ * smoothly between tracks without closing the output stream.
  *
  * @param {string[] | ((index: number) => Promise<string|null> | string | null)} tracksOrProvider
  * @param {object} [options]
- * @param {boolean} [options.loop=true] - Loop playlist array infinitely (24/7 radio mode)
- * @param {number} [options.itag=251] - Target audio itag (251 Guest or 774 HQ)
- * @param {boolean} [options.guest=true] - Force Guest session for 251
+ * @param {boolean} [options.loop=true] - Loop playlist array infinitely
+ * @param {number} [options.itag=251] - Target audio itag
+ * @param {boolean} [options.guest=true] - Force Guest session
+ * @param {boolean|object} [options.smooth] - Opt-in SmoothStreamPacer
+ * @param {number} [options.maxConsecutiveSkips=15] - Skip loop guard
  */
 function createContinuousAudioStream(tracksOrProvider, options = {}) {
   let aborted = false;
@@ -712,7 +1086,14 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
   let retryTimer = null;
   let trackIndex = 0;
   let consecutiveErrors = 0;
+  let consecutiveSkips = 0;
   const loopPlaylist = options.loop !== false;
+  const maxConsecutiveSkips = Math.max(
+    1,
+    Math.floor(
+      Number(options.maxConsecutiveSkips) || DEFAULT_MAX_CONSECUTIVE_SKIPS
+    )
+  );
 
   const outStream = new Readable({
     highWaterMark: options.highWaterMark || 512 * 1024,
@@ -757,6 +1138,7 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
     try {
       target = await resolveNextTarget();
     } catch (err) {
+      if (aborted) return;
       consecutiveErrors++;
       outStream.emit('trackError', err);
       if (consecutiveErrors >= 5) {
@@ -767,24 +1149,31 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
       return;
     }
 
+    if (aborted) return;
     if (!target) {
       outStream.push(null);
       return;
     }
 
+    const thisIndex = trackIndex - 1;
+    paused = false;
     const sub = createSabrAudioStream(target, {
       ...options,
       loop: false,
+      smooth: false,
     });
     currentSubStream = sub;
+    let settled = false;
 
     sub.once('info', info => {
       consecutiveErrors = 0;
+      consecutiveSkips = 0;
       if (!aborted) outStream.emit('trackStart', info);
     });
 
     sub.on('data', chunk => {
       consecutiveErrors = 0;
+      consecutiveSkips = 0;
       if (aborted) return;
       if (!outStream.push(chunk)) {
         paused = true;
@@ -793,15 +1182,43 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
     });
 
     sub.once('end', () => {
-      if (aborted) return;
+      if (settled || aborted) return;
+      settled = true;
       currentSubStream = null;
       outStream.emit('trackEnd', target);
       setImmediate(startNextTrack);
     });
 
     sub.once('error', err => {
-      if (aborted) return;
+      if (settled || aborted) return;
+      settled = true;
       currentSubStream = null;
+
+      const isSkippable =
+        err instanceof PlayabilityError || err?.skipRecommended === true;
+      if (isSkippable) {
+        consecutiveSkips++;
+        outStream.emit('trackSkipped', {
+          target,
+          videoId:
+            err.videoId || extractVideoId(String(target || '')),
+          code: err.code || 'UNPLAYABLE',
+          reason: err.reason || err.message,
+          requiresLogin: Boolean(err.requiresLogin),
+          playabilityStatus: err.playabilityStatus || null,
+          index: thisIndex,
+        });
+        if (outStream.listenerCount('trackError') > 0) {
+          outStream.emit('trackError', err, target);
+        }
+        if (consecutiveSkips >= maxConsecutiveSkips) {
+          outStream.destroy(err);
+          return;
+        }
+        setImmediate(startNextTrack);
+        return;
+      }
+
       consecutiveErrors++;
       outStream.emit('trackError', err, target);
       if (consecutiveErrors >= 5) {
@@ -813,12 +1230,88 @@ function createContinuousAudioStream(tracksOrProvider, options = {}) {
   }
 
   startNextTrack();
+  if (options.smooth) {
+    return pipeSmooth(
+      outStream,
+      normalizeSmoothOptions(options.smooth, options.speed)
+    );
+  }
   return outStream;
+}
+
+/**
+ * Streams tracks continuously from an AudioQueue instance,
+ * inheriting user/profile context from the queue unless overridden
+ * and prefetching metadata for the next queued track on trackStart.
+ *
+ * @param {object} queue - AudioQueue instance
+ * @param {object} [options] - Stream and optional smooth options
+ */
+function streamQueue(queue, options = {}) {
+  if (!queue || typeof queue.next !== 'function') {
+    throw new TypeError('queue must be an AudioQueue instance');
+  }
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const hasExplicitUser = opts.userId !== undefined;
+  const hasExplicitProfile = opts.profileId !== undefined;
+  const hasExplicitStore = opts.profileStore !== undefined;
+
+  const mergedOpts = {
+    ...opts,
+    userId: hasExplicitUser ? opts.userId : queue.userId,
+    profileId: hasExplicitProfile ? opts.profileId : queue.profileId,
+    profileStore: hasExplicitStore
+      ? opts.profileStore
+      : queue.profileStore,
+    loop: false,
+  };
+
+  const syncQueueAuth = () => {
+    if (!hasExplicitUser) mergedOpts.userId = queue.userId;
+    if (!hasExplicitProfile) mergedOpts.profileId = queue.profileId;
+    if (!hasExplicitStore) mergedOpts.profileStore = queue.profileStore;
+  };
+
+  const stream = createContinuousAudioStream(async () => {
+    syncQueueAuth();
+    const item = await queue.next();
+    return item ? item.videoId || item.url : null;
+  }, mergedOpts);
+
+  const { smooth: _omitSmooth, ...prefetchBase } = mergedOpts;
+  stream.on('trackStart', info => {
+    if (
+      queue.currentTrack &&
+      !queue.currentTrack.videoId &&
+      info &&
+      info.videoId
+    ) {
+      queue.currentTrack.videoId = info.videoId;
+      queue.lastSeedVideoId = info.videoId;
+      if (typeof queue._recordHistory === 'function') {
+        queue._recordHistory(info.videoId);
+      }
+    }
+    if (typeof queue.prefetchNextTrack === 'function') {
+      syncQueueAuth();
+      queue.prefetchNextTrack({
+        ...prefetchBase,
+        userId: mergedOpts.userId,
+        profileId: mergedOpts.profileId,
+        profileStore: mergedOpts.profileStore,
+      });
+    }
+  });
+
+  stream.queue = queue;
+  return stream;
 }
 
 module.exports = {
   createSabrAudioStream,
   createContinuousAudioStream,
+  streamQueue,
   downloadSabrAudio,
 };
 

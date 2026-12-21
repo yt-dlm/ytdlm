@@ -1,11 +1,13 @@
 """
 ytdlm Python SDK — Real-Time YouTube SABR UMP Audio Streamer & Client
 =====================================================================
-Supports two zero-latency modes for Python apps and `discord.py` / `py-cord` / `nextcord` bots:
-1. Subprocess Pipe Mode (`open_stream_pipe`): Spawns `ytdlm stream <url> -o -` and yields a live
-   stdout binary pipe of WebM/Opus audio chunks (starts in ~300ms).
-2. HTTP Gateway Mode (`get_stream_url`): Connects to `ytdlm serve` HTTP micro-server (`http://127.0.0.1:8787`)
-   so FFmpeg or `discord.FFmpegOpusAudio` can stream directly via HTTP URL (including playback speed 0.10x to 4.00x).
+Supports two zero-latency modes for Python audio pipelines and media applications:
+1. Subprocess Pipe Mode (`open_stream_pipe` / `watch_live_pipe`): Spawns `ytdlm stream`
+   or `ytdlm watchlive` and yields a live stdout binary pipe of WebM/Opus or fMP4/AAC
+   audio chunks (with optional `--smooth` packet pacing and multi-profile auth).
+2. HTTP Gateway Mode (`get_stream_url` / `get_watchlive_url`): Connects to the
+   `ytdlm serve` HTTP micro-server (`http://127.0.0.1:8787`) so FFmpeg or any HTTP
+   audio player can stream directly via URL (including playback speed 0.10x to 4.00x).
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ MAX_START_MS = 7 * 24 * 60 * 60 * 1000
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _URL_FORBIDDEN_WS_CTRL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@][A-Za-z0-9._:@-]{0,127}$")
+_RESERVED_IDS = frozenset({"__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"})
 
 
 def normalize_playback_speed(speed: Union[float, int, str, None] = 1.0) -> float:
@@ -154,6 +158,23 @@ def _validate_positional(val: Any, name: str) -> str:
     return val
 
 
+def _validate_id(val: Any, name: str) -> str:
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"Invalid {name}: expected non-empty string")
+    if not _SAFE_ID_RE.match(val) or val == "." or ".." in val or val in _RESERVED_IDS:
+        raise ValueError(
+            f"Invalid {name}: must be 1..128 chars in [A-Za-z0-9._:@-], "
+            "must not start with '-', must not contain '..', and must not be a reserved identifier"
+        )
+    return val
+
+
+def _validate_optional_id(val: Optional[str], name: str) -> Optional[str]:
+    if val is None:
+        return None
+    return _validate_id(val, name)
+
+
 def _validate_api_key(api_key: Optional[str]) -> Optional[str]:
     if api_key is None or api_key == "":
         return None
@@ -261,6 +282,9 @@ class YtdlmClient:
         url_or_query: str,
         itag: Optional[int] = None,
         speed: Union[float, str, None] = None,
+        smooth: bool = False,
+        profile_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> TrackInfo:
         """Fetches track metadata and SABR format details."""
         target = _validate_positional(url_or_query, "url_or_query")
@@ -271,21 +295,35 @@ class YtdlmClient:
             99999,
         )
         spd = normalize_playback_speed(speed if speed is not None else self.default_speed)
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        safe_user_id = _validate_optional_id(user_id, "user_id")
+        effective_guest = self.force_guest and not (safe_profile_id or safe_user_id)
+
         if self.server_url:
-            data = self._http_get_json(
-                "/info",
-                {
-                    "v": target,
-                    "itag": str(target_itag),
-                    "guest": "1" if self.force_guest else "0",
-                    "speed": str(spd),
-                },
-            )
+            params: Dict[str, str] = {
+                "v": target,
+                "itag": str(target_itag),
+                "guest": "1" if effective_guest else "0",
+                "speed": str(spd),
+            }
+            if smooth:
+                params["smooth"] = "1"
+            if safe_profile_id is not None:
+                params["profile"] = safe_profile_id
+            if safe_user_id is not None:
+                params["user"] = safe_user_id
+            data = self._http_get_json("/info", params)
             return TrackInfo.from_dict(data)
 
         cmd = self._build_cmd("info", "-f", str(target_itag), "--speed", str(spd), "-j", "-q")
-        if self.force_guest:
+        if effective_guest:
             cmd.append("--guest")
+        if smooth:
+            cmd.append("--smooth")
+        if safe_profile_id is not None:
+            cmd.extend(["--profile", safe_profile_id])
+        if safe_user_id is not None:
+            cmd.extend(["--user", safe_user_id])
         cmd.extend(["--", target])
         out = subprocess.check_output(cmd, text=True, encoding="utf-8", timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
         return TrackInfo.from_dict(json.loads(out))
@@ -311,10 +349,13 @@ class YtdlmClient:
         start_ms: int = 0,
         loop: bool = False,
         speed: Union[float, str, None] = None,
+        smooth: bool = False,
+        profile_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> subprocess.Popen:
         """
         Spawns `ytdlm stream` and returns a `Popen` process whose `.stdout` is a live
-        real-time WebM/Opus byte stream suitable for `discord.FFmpegOpusAudio(..., pipe=True)`.
+        real-time audio byte stream suitable for FFmpeg or custom audio pipelines.
         """
         target = _validate_positional(url_or_query, "url_or_query")
         target_itag = _coerce_bounded_int(
@@ -325,6 +366,10 @@ class YtdlmClient:
         )
         safe_start_ms = _coerce_bounded_int(start_ms, "start_ms", 0, MAX_START_MS, clamp=True)
         spd = normalize_playback_speed(speed if speed is not None else self.default_speed)
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        safe_user_id = _validate_optional_id(user_id, "user_id")
+        effective_guest = self.force_guest and not (safe_profile_id or safe_user_id)
+
         cmd = self._build_cmd(
             "stream",
             "-f",
@@ -337,10 +382,16 @@ class YtdlmClient:
             "-",
             "-q",
         )
-        if self.force_guest:
+        if effective_guest:
             cmd.append("--guest")
         if loop:
             cmd.append("--loop")
+        if smooth:
+            cmd.append("--smooth")
+        if safe_profile_id is not None:
+            cmd.extend(["--profile", safe_profile_id])
+        if safe_user_id is not None:
+            cmd.extend(["--user", safe_user_id])
         cmd.extend(["--", target])
 
         return subprocess.Popen(  # nosec B603
@@ -358,6 +409,9 @@ class YtdlmClient:
         start_sec: Optional[float] = None,
         loop: bool = False,
         speed: Union[float, str, None] = None,
+        smooth: bool = False,
+        profile_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> str:
         """
         Returns an HTTP streaming URL when using `ytdlm serve` mode (default http://127.0.0.1:8787).
@@ -381,17 +435,175 @@ class YtdlmClient:
         else:
             effective_start_ms = _coerce_bounded_int(start_ms, "start_ms", 0, MAX_START_MS, clamp=True)
         spd = normalize_playback_speed(speed if speed is not None else self.default_speed)
-        params = urllib.parse.urlencode(
-            {
-                "v": target,
-                "itag": str(target_itag),
-                "guest": "1" if self.force_guest else "0",
-                "start": str(effective_start_ms),
-                "loop": "1" if loop else "0",
-                "speed": str(spd),
-            }
-        )
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        safe_user_id = _validate_optional_id(user_id, "user_id")
+        effective_guest = self.force_guest and not (safe_profile_id or safe_user_id)
+
+        query_params: Dict[str, str] = {
+            "v": target,
+            "itag": str(target_itag),
+            "guest": "1" if effective_guest else "0",
+            "start": str(effective_start_ms),
+            "loop": "1" if loop else "0",
+            "speed": str(spd),
+        }
+        if smooth:
+            query_params["smooth"] = "1"
+        if safe_profile_id is not None:
+            query_params["profile"] = safe_profile_id
+        if safe_user_id is not None:
+            query_params["user"] = safe_user_id
+        params = urllib.parse.urlencode(query_params)
         return f"{base}/stream?{params}"
+
+    def watch_live_pipe(
+        self,
+        url_or_query: str,
+        smooth: bool = False,
+        profile_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> subprocess.Popen:
+        """
+        Spawns `ytdlm watchlive -o - -q` and returns a `Popen` process whose `.stdout`
+        emits a gapless live fMP4/AAC audio stream suitable for real-time players.
+        """
+        target = _validate_positional(url_or_query, "url_or_query")
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        safe_user_id = _validate_optional_id(user_id, "user_id")
+
+        cmd = self._build_cmd("watchlive", "-o", "-", "-q")
+        if smooth:
+            cmd.append("--smooth")
+        if safe_profile_id is not None:
+            cmd.extend(["--profile", safe_profile_id])
+        if safe_user_id is not None:
+            cmd.extend(["--user", safe_user_id])
+        cmd.extend(["--", target])
+
+        return subprocess.Popen(  # nosec B603
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=64 * 1024,
+        )
+
+    def get_watchlive_url(
+        self,
+        url_or_query: str,
+        smooth: bool = False,
+        profile_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> str:
+        """
+        Returns a live HTTP streaming URL (`GET /watchlive`) for `ytdlm serve` mode.
+        """
+        target = _validate_positional(url_or_query, "url_or_query")
+        base = _validate_http_url(self.server_url or "http://127.0.0.1:8787")
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        safe_user_id = _validate_optional_id(user_id, "user_id")
+
+        query_params: Dict[str, str] = {
+            "v": target,
+            "smooth": "1" if smooth else "0",
+        }
+        if safe_profile_id is not None:
+            query_params["profile"] = safe_profile_id
+        if safe_user_id is not None:
+            query_params["user"] = safe_user_id
+        return f"{base}/watchlive?{urllib.parse.urlencode(query_params)}"
+
+    def get_related(
+        self,
+        url_or_query: str,
+        limit: int = 20,
+        personalized: bool = False,
+        profile_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetches related / up-next recommendations via HTTP gateway (`GET /related`)
+        or CLI (`ytdlm queue related`).
+        """
+        target = _validate_positional(url_or_query, "url_or_query")
+        safe_limit = _coerce_bounded_int(limit, "limit", 1, 50, clamp=True)
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        safe_user_id = _validate_optional_id(user_id, "user_id")
+
+        if self.server_url:
+            params: Dict[str, str] = {
+                "v": target,
+                "limit": str(safe_limit),
+                "personalized": "1" if personalized else "0",
+            }
+            if safe_profile_id is not None:
+                params["profile"] = safe_profile_id
+            if safe_user_id is not None:
+                params["user"] = safe_user_id
+            return self._http_get_json("/related", params)
+
+        cmd = self._build_cmd("queue", "related", "-n", str(safe_limit), "-j", "-q")
+        cmd.append("--personalized" if personalized else "--no-personalized")
+        if safe_profile_id is not None:
+            cmd.extend(["--profile", safe_profile_id])
+        if safe_user_id is not None:
+            cmd.extend(["--user", safe_user_id])
+        cmd.extend(["--", target])
+        out = subprocess.check_output(cmd, text=True, encoding="utf-8", timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+        return json.loads(out)
+
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        """Lists stored profile metadata via CLI (`ytdlm profile list -j -q`). Never exposes tokens."""
+        cmd = self._build_cmd("profile", "list", "-j", "-q")
+        out = subprocess.check_output(cmd, text=True, encoding="utf-8", timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+        data = json.loads(out)
+        if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+            return data["profiles"]
+        if isinstance(data, list):
+            return data
+        raise ValueError("Unexpected profile list JSON format")
+
+    def delete_profile(self, profile_id: str) -> None:
+        """Deletes a profile (logs out and unmaps linked users) via CLI (`ytdlm profile delete`)."""
+        safe_profile_id = _validate_id(profile_id, "profile_id")
+        cmd = self._build_cmd("profile", "delete", "-q", "--", safe_profile_id)
+        subprocess.check_call(cmd, timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+
+    def delete_own_profile(self, user_id: str, profile_id: Optional[str] = None) -> None:
+        """Deletes a profile owned by `user_id` via CLI (`ytdlm profile delete --owner`)."""
+        safe_user_id = _validate_id(user_id, "user_id")
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        cmd = self._build_cmd("profile", "delete", "--owner", safe_user_id, "-q")
+        if safe_profile_id is not None:
+            cmd.extend(["--", safe_profile_id])
+        subprocess.check_call(cmd, timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+
+    def map_user_profile(self, user_id: str, profile_id: str) -> None:
+        """Maps a user identifier to a stored profile via CLI (`ytdlm map set`)."""
+        safe_user_id = _validate_id(user_id, "user_id")
+        safe_profile_id = _validate_id(profile_id, "profile_id")
+        cmd = self._build_cmd("map", "set", "-q", "--", safe_user_id, safe_profile_id)
+        subprocess.check_call(cmd, timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+
+    def unmap_user_profile(self, user_id: str) -> None:
+        """Removes a user's profile mapping via CLI (`ytdlm map remove`)."""
+        safe_user_id = _validate_id(user_id, "user_id")
+        cmd = self._build_cmd("map", "remove", "-q", "--", safe_user_id)
+        subprocess.check_call(cmd, timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+
+    def lock_user_profile(self, user_id: str, profile_id: Optional[str] = None) -> None:
+        """Locks a user to a single profile via CLI (`ytdlm map lock`)."""
+        safe_user_id = _validate_id(user_id, "user_id")
+        safe_profile_id = _validate_optional_id(profile_id, "profile_id")
+        cmd = self._build_cmd("map", "lock", "-q", "--", safe_user_id)
+        if safe_profile_id is not None:
+            cmd.append(safe_profile_id)
+        subprocess.check_call(cmd, timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
+
+    def unlock_user_profile(self, user_id: str) -> None:
+        """Removes a user's single-profile lock via CLI (`ytdlm map unlock`)."""
+        safe_user_id = _validate_id(user_id, "user_id")
+        cmd = self._build_cmd("map", "unlock", "-q", "--", safe_user_id)
+        subprocess.check_call(cmd, timeout=DEFAULT_CLI_TIMEOUT)  # nosec B603
 
     def download(
         self,
