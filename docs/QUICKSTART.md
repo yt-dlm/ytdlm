@@ -43,6 +43,13 @@ ytdlm "ytsearch:Big Buck Bunny Blender Foundation" -f 251 --smooth -o - -q | mpv
 
 # Change playback speed (0.10x to 4.00x; comma or dot decimals) + tape mode
 ytdlm stream "aqz-KE-bpKQ" --speed 0.85 --tape --smooth | ffplay -i pipe:0 -nodisp
+
+# Tune pacer headroom/maxSpeed and enable Guest fallback + transient retry count
+ytdlm stream "aqz-KE-bpKQ" --user user_alice --guest-fallback --max-retries 12 \
+  --smooth --smooth-headroom 1.5 --smooth-max-speed 2.0 | ffplay -i pipe:0 -nodisp
+
+# Stream raw length-prefixed 20ms Opus frames ([uint16 BE][Opus]) with a 180s cache
+ytdlm stream "aqz-KE-bpKQ" --opus-frames --max-buffer-sec 180 > frames.bin
 ```
 
 ### Listen to a live broadcast (`watchlive`)
@@ -85,7 +92,7 @@ ytdlm queue stream "aqz-KE-bpKQ" --max-size 20 --smooth | ffplay -i pipe:0 -nodi
 ### Set up an encrypted multi-profile login & user mapping
 
 ```bash
-# 1. Start device-code login (prompts you to visit google.com/device)
+# 1. Start device-code login (prints youtube.com/activate + google.com/device and code)
 ytdlm profile login --label "Studio Account"
 
 # 2. List stored profiles (safe metadata only — tokens are never printed)
@@ -105,19 +112,37 @@ ytdlm profile delete <profile_id>
 
 ## 3. Node.js Recipes
 
-### Real-time audio stream with smooth pacing
+### Real-time audio stream with smooth pacing, retry backoff & Guest fallback
+
+`ytdlm` handles Node 22/24 large YouTube response headers automatically (`fetchTextLargeHeaders`, 64 KB cap) and retries transient network/HTTP drops with capped exponential backoff (`0.5s -> 1s -> 2s -> 4s -> 8s`):
 
 ```javascript
-const { streamAudio } = require('@ytdlm/ytdlm');
+const { streamAudio, setPoTokenProvider } = require('@ytdlm/ytdlm');
+
+// Optional: attach a Proof-of-Origin token generator to mitigate Guest LOGIN_REQUIRED checks
+// setPoTokenProvider(async ({ visitorData, videoId }) => generatePoToken(visitorData, videoId));
 
 const stream = streamAudio('aqz-KE-bpKQ', {
-  smooth: true,       // steady token-bucket packet pacing
-  startTimeMs: 0,     // instant seek offset
-  speed: 1.0,         // 0.10 .. 4.00
+  userId: 'user_alice',
+  fallbackToGuestOnProfileError: true, // missing/revoked profile -> automatic Guest (251) fallback
+  guestFallbackProfileId: null,        // optional rescue profile ID(s) if Guest hits LOGIN_REQUIRED
+  maxTransientRetries: 12,             // default: 12 (clamped 1..30)
+  maxRetryBackoffMs: 8000,             // default: 8000ms (clamped 500..30000)
+  maxRefreshCount: 8,                  // default: 8 (clamped 1..20)
+  smooth: { headroom: 1.5, maxSpeed: 2.0 },
+  startTimeMs: 0,
+  speed: 1.0,
 });
 
 stream.on('info', info => {
   console.log(`Playing [${info.mode}] ${info.title} (${info.bitrate} bps)`);
+  if (info.authFallback) {
+    console.warn(`Auth fallback: ${info.authFallback} (${info.authFallbackReason})`);
+  }
+});
+
+stream.on('retry', evt => {
+  console.warn(`Transient retry #${evt.attempt} in ${evt.delayMs}ms: ${evt.reason}`);
 });
 
 stream.on('error', err => {
@@ -126,6 +151,45 @@ stream.on('error', err => {
 
 // Pipe to an HTTP response, file, decoder, or audio output sink
 stream.pipe(process.stdout);
+```
+
+### Raw 20ms Opus frames with `OpusFrameStream` + `OpusFrameCache` (`0ms` seek)
+
+Use `createOpusFrameStream()` when your player consumes raw 20ms Opus packets directly without FFmpeg. It buffers up to 180s of frames in `OpusFrameCache`, re-stitches seamlessly across network drops (`restitch`), and supports instant `0ms` seeking within cached audio (`seekInCache`):
+
+```javascript
+const { createOpusFrameStream } = require('@ytdlm/ytdlm');
+
+const opus = createOpusFrameStream('aqz-KE-bpKQ', {
+  maxBufferSec: 180,     // default: 180s lookahead (clamped 5..600)
+  keepHistorySec: 30,    // retain 30s of played frames for instant rewind
+  paced: false,          // pull mode (set true for monotonic 20ms hrtime pacing)
+  fallbackToGuestOnProfileError: true,
+});
+
+opus.on('restitch', evt => {
+  console.log(`Seamless re-stitch at ${evt.resumeMs}ms (refresh #${evt.refreshCount})`);
+});
+
+(async () => {
+  const info = await opus.getInfo();
+  console.log(`Opus frames ready: ${info.title} (itag ${info.itag})`);
+
+  let count = 0;
+  for await (const item of opus) {
+    // item = { frame: Buffer, timestampMs, durationMs, byteLength, isSilence }
+    if (count === 0) {
+      console.log(`First frame: ${item.byteLength}B @ ${item.timestampMs}ms`);
+    }
+    count++;
+    if (count === 50) {
+      const rewound = opus.seekInCache(0); // 0ms seek inside cache
+      console.log('Rewound to 0ms in cache:', rewound, opus.getCacheStats());
+      opus.destroy();
+      break;
+    }
+  }
+})();
 ```
 
 ### Continuous `AudioQueue` with auto-skip & personalization toggle
@@ -190,7 +254,7 @@ async function main() {
     label: 'Primary Account',
     ownerUserId: 'user_alice',
   });
-  console.log(`Open ${pending.verificationUrl} and enter: ${pending.userCode}`);
+  console.log(`Open ${pending.activateUrl} (or ${pending.verificationUrl}) and enter: ${pending.userCode}`);
   const profile = await store.completeProfileLogin(pending);
   console.log('Stored encrypted profile:', profile.id);
 
@@ -225,11 +289,18 @@ ytdlm serve --port 8787 --host 127.0.0.1
 Test the read-only endpoints with `curl`:
 
 ```bash
-# Health check
+# Health check (includes activeStreams, uptimeSec, memoryRssBytes, cacheStats) & lazy metrics
 curl http://127.0.0.1:8787/health
+curl http://127.0.0.1:8787/metrics
 
-# Stream paced audio (returns audio/webm or audio/mp4)
-curl -o sample.webm "http://127.0.0.1:8787/stream?v=aqz-KE-bpKQ&smooth=1"
+# Stream paced audio with custom headroom/maxSpeed (returns audio/webm or audio/mp4)
+curl -o sample.webm "http://127.0.0.1:8787/stream?v=aqz-KE-bpKQ&smooth=1&smoothHeadroom=1.5&smoothMaxSpeed=2.0"
+
+# Stream raw 20ms Opus frames ([uint16 BE][Opus], Content-Type: application/vnd.ytdlm.opus-frames)
+curl -o frames.bin "http://127.0.0.1:8787/stream?v=aqz-KE-bpKQ&format=opus-frames&maxBufferSec=180"
+
+# Enable per-request Guest fallback on missing/revoked profile (check X-Auth-Fallback headers)
+curl -i "http://127.0.0.1:8787/info?v=aqz-KE-bpKQ&profile=missing_prof&guestFallback=1"
 
 # Stream a live broadcast (returns audio/mp4)
 curl -o live.m4a "http://127.0.0.1:8787/watchlive?v=<live_video_id_or_url>&smooth=1"
@@ -243,16 +314,28 @@ curl "http://127.0.0.1:8787/formats?v=aqz-KE-bpKQ"
 
 ### Opting into mutating profile, mapping, and queue routes
 
-Mutating HTTP routes (`POST` / `DELETE`, plus `/profiles`, `/mappings`, `/queues`) are **disabled by default** and fail closed unless you provide **both** `YTDLM_ALLOW_MUTATIONS=1` and a non-empty `YTDLM_API_KEY`:
+Mutating HTTP routes (`POST` / `DELETE`, plus `/profiles`, `/users/:userId/profile`, `/mappings`, `/queues`) are **disabled by default** and fail closed unless you provide **both** `YTDLM_ALLOW_MUTATIONS=1` (or `--allow-mutations`) and a non-empty `YTDLM_API_KEY`:
 
 ```bash
 # PowerShell
 $env:YTDLM_ALLOW_MUTATIONS = "1"
 $env:YTDLM_API_KEY = "replace-with-a-strong-random-secret"
-ytdlm serve --port 8787 --host 127.0.0.1
+ytdlm serve --port 8787 --host 127.0.0.1 --allow-mutations
 ```
 
 ```bash
+# Start TV device-code login (returns loginId, userCode, verificationUrl, activateUrl)
+curl -X POST http://127.0.0.1:8787/profiles/login/start \
+  -H "X-API-Key: replace-with-a-strong-random-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"label":"Studio Account","ownerUserId":"user_alice"}'
+
+# Inspect a user's mapped profile metadata or check a profile's OAuth health
+curl -H "X-API-Key: replace-with-a-strong-random-secret" \
+  "http://127.0.0.1:8787/users/user_alice/profile"
+curl -H "X-API-Key: replace-with-a-strong-random-secret" \
+  "http://127.0.0.1:8787/profiles/<profile_id>/health"
+
 # Create a managed queue and stream it with smooth pacing
 curl -X POST http://127.0.0.1:8787/queues/room-1 \
   -H "X-API-Key: replace-with-a-strong-random-secret" \
@@ -268,26 +351,34 @@ curl -H "X-API-Key: replace-with-a-strong-random-secret" \
 ## 5. Python Recipe (`sdks/python/ytdlm.py`)
 
 ```python
-from ytdlm import YtdlmClient
+from ytdlm import YtdlmClient, YtdlmPlayabilityError
 
-client = YtdlmClient(server_url="http://127.0.0.1:8787")
+# Launch a managed local HTTP daemon (ephemeral port + session API key via env)
+with YtdlmClient.start_daemon() as client:
+    # 1. Parsed HTTP byte stream with header metadata
+    with client.open_http_stream(
+        "aqz-KE-bpKQ",
+        smooth=True,
+        smooth_headroom=1.5,
+        smooth_max_speed=2.0,
+        guest_fallback=True,
+    ) as stream:
+        print(f"Streaming itag={stream.itag} mode={stream.mode} fallback={stream.auth_fallback}")
+        first_bytes = stream.read(8192)
 
-# 1. Paced audio pipe
-proc = client.open_stream_pipe("aqz-KE-bpKQ", smooth=True, speed=1.0)
-first_bytes = proc.stdout.read(8192)
-proc.terminate()
+    # 2. Raw 20ms Opus frames over HTTP (no FFmpeg)
+    for i, frame in enumerate(client.iter_opus_frames("aqz-KE-bpKQ", max_buffer_sec=180)):
+        if i >= 20:
+            break
 
-# 2. Livestream pipe or URL
-live_url = client.get_watchlive_url("<live_video_id_or_url>", smooth=True)
-live_proc = client.watch_live_pipe("<live_video_id_or_url>", smooth=True)
-live_proc.terminate()
+    # 3. Livestream URL, related tracks & lazy metrics
+    live_url = client.get_watchlive_url("<live_video_id_or_url>", smooth=True)
+    related = client.get_related("aqz-KE-bpKQ", limit=5, personalized=False)
+    print([item["title"] for item in related.get("items", [])])
+    print("Active streams:", client.get_metrics()["activeStreams"])
 
-# 3. Related tracks
-related = client.get_related("aqz-KE-bpKQ", limit=5, personalized=False)
-print([item["title"] for item in related.get("items", [])])
-
-# 4. Lossless video download
-client.download_video("aqz-KE-bpKQ", output_path="./downloads", quality="1080p")
+    # 4. Lossless video download
+    client.download_video("aqz-KE-bpKQ", output_path="./downloads", quality="1080p")
 ```
 
 See [`sdks/python/audio_player.py`](../sdks/python/audio_player.py) and [`sdks/python/README.md`](../sdks/python/README.md).
@@ -361,7 +452,23 @@ pub async fn run_demo() -> std::io::Result<()> {
 
 ---
 
+## 8. Running the Test Suite
+
+```bash
+# Deterministic offline unit & security tests (zero network calls)
+npm run test:offline
+# Equivalent: node test/verify.js --offline
+
+# Full offline + CI-aware live integration suite
+npm test
+
+# Live verification using a stored OAuth profile (useful on Guest-restricted networks)
+node test/verify.js --live --profile-id <profile_id>
+```
+
+---
+
 ## Next Steps
 
-- Multi-profile encryption, user mapping, locks, and HTTP security: **[Profiles & Security Guide](./PROFILES_AND_SECURITY.md)**
-- Auto-queue, playability skipping, livestream splicing, smooth pacing, and RAM profile: **[Queue, WatchLive & Smooth Streaming Guide](./QUEUE_WATCHLIVE_SMOOTH.md)**
+- Multi-profile encryption, user mapping, locks, Guest fallback, and HTTP security: **[Profiles & Security Guide](./PROFILES_AND_SECURITY.md)**
+- Auto-queue, playability skipping, livestream splicing, smooth pacing, `OpusFrameStream`, and RAM profile: **[Queue, WatchLive & Smooth Streaming Guide](./QUEUE_WATCHLIVE_SMOOTH.md)**

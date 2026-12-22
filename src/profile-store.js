@@ -4,7 +4,6 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { AsyncLocalStorage } = require('async_hooks');
 const {
   fetchValidated,
   readResponseJson,
@@ -48,6 +47,7 @@ const OAUTH_TOKEN_URL =
 const OAUTH_REVOKE_URL =
   'https://oauth2.googleapis.com/revoke';
 const DEFAULT_VERIFY_URL = 'https://www.google.com/device';
+const ACTIVATE_URL = 'https://www.youtube.com/activate';
 const DEVICE_GRANT_TYPE =
   'http://oauth.net/grant_type/device/1.0';
 
@@ -84,6 +84,13 @@ const PROFILE_ERROR_CODES = Object.freeze({
   INVALID_MASTER_KEY: 'INVALID_MASTER_KEY',
   AUTH_POLL_TIMEOUT: 'AUTH_POLL_TIMEOUT',
 });
+
+const PROFILE_FALLBACK_CODES = new Set([
+  PROFILE_ERROR_CODES.PROFILE_NOT_FOUND,
+  PROFILE_ERROR_CODES.PROFILE_TOKEN_REVOKED,
+  PROFILE_ERROR_CODES.DECRYPTION_FAILED,
+  PROFILE_ERROR_CODES.INVALID_PROFILE_ID,
+]);
 
 const REQUIRED_ADAPTER_METHODS = [
   'getMeta',
@@ -460,7 +467,6 @@ class SqliteAdapter {
     this.dbPath = dbPath;
     this._inTx = false;
     this._txChain = Promise.resolve();
-    this._txContext = new AsyncLocalStorage();
     this._closed = false;
 
     const isMem = dbPath === ':memory:';
@@ -719,10 +725,6 @@ class SqliteAdapter {
   }
 
   async transaction(fn) {
-    if (this._txContext.getStore() === true) {
-      this._assertOpen();
-      return await fn();
-    }
     const prev = this._txChain;
     let release;
     this._txChain = new Promise(resolve => {
@@ -735,7 +737,7 @@ class SqliteAdapter {
       this._inTx = true;
       this._db.exec('BEGIN IMMEDIATE');
       begun = true;
-      const result = await this._txContext.run(true, fn);
+      const result = await fn();
       this._db.exec('COMMIT');
       begun = false;
       return result;
@@ -776,7 +778,6 @@ class EncryptedFileAdapter {
     this._filePath = filePath;
     this._inTx = false;
     this._txChain = Promise.resolve();
-    this._txContext = new AsyncLocalStorage();
     this._closed = false;
     this._state = this._loadState();
   }
@@ -986,10 +987,6 @@ class EncryptedFileAdapter {
   }
 
   async transaction(fn) {
-    if (this._txContext.getStore() === true) {
-      this._assertOpen();
-      return await fn();
-    }
     const prev = this._txChain;
     let release;
     this._txChain = new Promise(resolve => {
@@ -1005,7 +1002,7 @@ class EncryptedFileAdapter {
       );
       this._inTx = true;
       begun = true;
-      const result = await this._txContext.run(true, fn);
+      const result = await fn();
       this._persistNow();
       begun = false;
       return result;
@@ -1045,7 +1042,6 @@ class ProfileStore {
         : undefined;
     this._refreshInFlight = new Map();
     this._keyLock = Promise.resolve();
-    this._keyLockCtx = new AsyncLocalStorage();
     this._encKey = null;
     this._saltHex = null;
     this._readyPromise = null;
@@ -1103,9 +1099,6 @@ class ProfileStore {
   }
 
   async _withKeyLock(fn) {
-    if (this._keyLockCtx.getStore() === true) {
-      return await fn();
-    }
     const prev = this._keyLock;
     let release;
     this._keyLock = new Promise(resolve => {
@@ -1113,7 +1106,7 @@ class ProfileStore {
     });
     await prev;
     try {
-      return await this._keyLockCtx.run(true, fn);
+      return await fn();
     } finally {
       release();
     }
@@ -1424,6 +1417,7 @@ class ProfileStore {
       userCode: data.user_code,
       verificationUrl:
         data.verification_url || DEFAULT_VERIFY_URL,
+      activateUrl: ACTIVATE_URL,
       expiresIn: Number(data.expires_in) || 1800,
       interval: Number(data.interval) || 5,
     };
@@ -2136,20 +2130,55 @@ class ProfileStore {
     profileId = null,
     userId = null,
     fallbackToGuest = false,
+    fallbackToGuestOnProfileError = false,
   } = {}) {
     await this._ensureReady();
+    const fallbackOnErr = fallbackToGuestOnProfileError === true;
+    const allowRevoked = fallbackToGuest === true || fallbackOnErr;
+    const makeFallback = (reason, revokedId = null) => {
+      const out = {
+        accessToken: null,
+        profileId: null,
+        isGuest: true,
+        authFallback: 'guest',
+        authFallbackReason: reason,
+        fallbackReason: reason,
+      };
+      if (revokedId) {
+        out.revokedProfileId = revokedId;
+      }
+      return out;
+    };
+
     let targetId = null;
 
     if (profileId !== null && profileId !== undefined) {
-      targetId = validateProfileId(profileId);
+      try {
+        targetId = validateProfileId(profileId);
+      } catch (err) {
+        if (
+          fallbackOnErr &&
+          err instanceof ProfileStoreError &&
+          err.code === PROFILE_ERROR_CODES.INVALID_PROFILE_ID
+        ) {
+          return makeFallback(err.code);
+        }
+        throw err;
+      }
     } else if (userId !== null && userId !== undefined) {
       validateUserId(userId);
       const mapping = await this._adapter.getUserMapping(userId);
       if (!mapping) {
+        if (fallbackOnErr) {
+          return makeFallback(
+            PROFILE_ERROR_CODES.PROFILE_NOT_FOUND
+          );
+        }
         return {
           accessToken: null,
           profileId: null,
           isGuest: true,
+          authFallback: null,
         };
       }
       targetId = mapping.profile_id;
@@ -2158,6 +2187,7 @@ class ProfileStore {
         accessToken: null,
         profileId: null,
         isGuest: true,
+        authFallback: null,
       };
     }
 
@@ -2168,24 +2198,52 @@ class ProfileStore {
         accessToken: res.accessToken,
         profileId: targetId,
         isGuest: false,
+        authFallback: null,
       };
     } catch (err) {
-      if (
-        fallbackToGuest &&
-        err instanceof ProfileStoreError &&
-        err.code === PROFILE_ERROR_CODES.PROFILE_TOKEN_REVOKED
-      ) {
-        return {
-          accessToken: null,
-          profileId: null,
-          isGuest: true,
-          fallbackReason:
-            PROFILE_ERROR_CODES.PROFILE_TOKEN_REVOKED,
-          revokedProfileId: targetId,
-        };
+      if (err instanceof ProfileStoreError) {
+        const isRevoked =
+          err.code === PROFILE_ERROR_CODES.PROFILE_TOKEN_REVOKED;
+        const canFallback =
+          (fallbackOnErr &&
+            PROFILE_FALLBACK_CODES.has(err.code)) ||
+          (allowRevoked && isRevoked);
+        if (canFallback) {
+          return makeFallback(
+            err.code,
+            isRevoked ? targetId : null
+          );
+        }
       }
       throw err;
     }
+  }
+
+  async getStats() {
+    await this._ensureReady();
+    const rows = await this._adapter.listProfileRows();
+    const mappings = await this._adapter.listUserMappings();
+    const singleVal = await this._adapter.getMeta(
+      'single_profile_per_user'
+    );
+    let activeProfiles = 0;
+    let revokedProfiles = 0;
+    for (const row of rows) {
+      if (row.status === 'revoked') {
+        revokedProfiles++;
+      } else {
+        activeProfiles++;
+      }
+    }
+    return {
+      totalProfiles: rows.length,
+      activeProfiles,
+      revokedProfiles,
+      mappedUsers: mappings.length,
+      singleProfilePerUser:
+        singleVal === '1' || singleVal === 'true',
+      backend: this.backend,
+    };
   }
 
   async checkProfileHealth(profileId) {
@@ -2287,4 +2345,8 @@ module.exports = {
   getDefaultProfileStore,
   resetDefaultProfileStore,
   isSqliteAvailable,
+  TV_OAUTH,
+  OAUTH_DEVICE_CODE_URL: OAUTH_DEVICE_URL,
+  OAUTH_TOKEN_URL,
+  getDefaultConfigDir,
 };

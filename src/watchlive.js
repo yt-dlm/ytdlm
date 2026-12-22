@@ -10,6 +10,8 @@ const {
   fetchIosPlayer,
   fetchTvPlayer,
   resolveAuthToken,
+  resolveFallbackProfileIds,
+  isNonAgeLoginRequired,
 } = require('./innertube');
 const { decipherSabrUrl, getPlayerContext } = require('./decipher');
 const { isAllowedSabrRedirectUrl } = require('./protobuf');
@@ -18,6 +20,8 @@ const {
   readResponseBytes,
   readResponseJson,
   isAllowedYouTubeApiUrl,
+  isTransientNetworkError,
+  isTransientHttpStatus,
 } = require('./http-safe');
 const { pipeSmooth } = require('./smooth-stream');
 
@@ -26,12 +30,38 @@ const MIN_FETCH_TIMEOUT_MS = 3000;
 const MAX_FETCH_TIMEOUT_MS = 120000;
 const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
 const MAX_OEMBED_BYTES = 2 * 1024 * 1024;
-const MAX_CONSECUTIVE_REFRESHES = 5;
+const DEFAULT_MAX_REFRESH_COUNT = 8;
 const MAX_GAP_RETRIES = 4;
-const MAX_TRANSIENT_ERRORS = 5;
+const DEFAULT_MAX_TRANSIENT_RETRIES = 10;
+const DEFAULT_MAX_RETRY_BACKOFF_MS = 8000;
 const MAX_EMPTY_SEGMENTS = 6;
 const DEFAULT_HIGH_WATER_MARK = 256 * 1024;
 const DEFAULT_LIVE_MIME = 'audio/mp4; codecs="mp4a.40.2"';
+
+function clampInt(val, fallback, min, max) {
+  if (val === undefined || val === null || val === '') {
+    return fallback;
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function computeLiveRetryDelayMs(
+  attempt,
+  maxBackoffMs = DEFAULT_MAX_RETRY_BACKOFF_MS
+) {
+  const step = Math.max(0, Math.floor(Number(attempt) || 1) - 1);
+  const cap = clampInt(
+    maxBackoffMs,
+    DEFAULT_MAX_RETRY_BACKOFF_MS,
+    500,
+    30000
+  );
+  const base = Math.min(cap, 500 * Math.pow(2, step));
+  const jitter = (step * 37 + 19) % 151;
+  return base + jitter;
+}
 
 const HARD_PLAYABILITY_CODES = new Set([
   PLAYABILITY_CODES.AGE_RESTRICTED_LOGIN_REQUIRED,
@@ -486,7 +516,16 @@ function buildLivePlayabilityError(ps, videoId, authInfo = null) {
 
 async function tryExtractLiveCandidate(
   playerData,
-  { videoId, requestedItag, allowVod, isGuest, profileId, signal }
+  {
+    videoId,
+    requestedItag,
+    allowVod,
+    isGuest,
+    profileId,
+    signal,
+    authFallback = null,
+    authFallbackReason = null,
+  }
 ) {
   const ps = playerData?.playabilityStatus || null;
   if (ps?.status !== 'OK' || !playerData?.streamingData) {
@@ -558,6 +597,10 @@ async function tryExtractLiveCandidate(
       channels: Number(fmt.audioChannels || 2),
       isGuest: Boolean(isGuest),
       profileId: isGuest ? null : profileId || null,
+      authFallback: authFallback || null,
+      authFallbackReason: authFallback
+        ? authFallbackReason || null
+        : null,
       streamUrl,
       mode: `LIVE_FMP4_${itag}`,
     },
@@ -600,7 +643,15 @@ async function resolveLiveContext(videoIdOrQuery, options = {}) {
   const requestedItag = opts.itag ? Number(opts.itag) : null;
   const allowVod = Boolean(opts.allowVod);
   const explicitGuest = Boolean(opts.guest);
-  const fallbackToGuest = opts.fallbackToGuest !== false;
+  const fallbackOnProfileErr = Boolean(
+    opts.fallbackToGuestOnProfileError
+  );
+  const fallbackToGuest =
+    opts.fallbackToGuest !== false || fallbackOnProfileErr;
+  const fallbackProfileIds = resolveFallbackProfileIds(
+    opts.guestFallbackProfileId
+  );
+  const poTokenProvider = opts.poTokenProvider;
   const hasExplicitAuth =
     !explicitGuest &&
     Boolean(opts.profileId || opts.userId || opts.accessToken);
@@ -609,9 +660,22 @@ async function resolveLiveContext(videoIdOrQuery, options = {}) {
   const signal = opts.signal || null;
 
   let authInfo = null;
+  let authFallback = null;
+  let authFallbackReason = null;
   let lastPlayability = null;
   let lastError = null;
   let sawNotLive = false;
+
+  const getStsQuiet = async () => {
+    let sts = 20732;
+    try {
+      const pCtx = await getPlayerContext(false);
+      if (pCtx?.sts) sts = pCtx.sts;
+    } catch (e) {
+      // Keep default sts when player context lookup fails
+    }
+    return sts;
+  };
 
   const tryTvAuth = async () => {
     if (!authInfo) {
@@ -623,26 +687,51 @@ async function resolveLiveContext(videoIdOrQuery, options = {}) {
           accessToken: null,
           profileId: null,
           fallbackReason: err?.code || 'AUTH_FAILED',
+          authFallback: fallbackOnProfileErr ? 'guest' : null,
+          authFallbackReason: fallbackOnProfileErr
+            ? err?.code || 'AUTH_FAILED'
+            : null,
         };
       }
     }
+    if (authInfo?.authFallback === 'guest') {
+      authFallback = 'guest';
+      authFallbackReason =
+        authInfo.authFallbackReason ||
+        authInfo.fallbackReason ||
+        'PROFILE_ERROR';
+    }
     if (!authInfo?.accessToken) return null;
 
-    let sts = 20732;
-    try {
-      const pCtx = await getPlayerContext(false);
-      if (pCtx?.sts) sts = pCtx.sts;
-    } catch (e) {
-      // Keep default sts when player context lookup fails
-    }
+    const sts = await getStsQuiet();
 
-    const tvData = await fetchTvPlayer(videoId, {
-      guest: false,
-      accessToken: authInfo.accessToken,
-      sts,
-      hl,
-      gl,
-    });
+    let tvData;
+    try {
+      tvData = await fetchTvPlayer(videoId, {
+        guest: false,
+        accessToken: authInfo.accessToken,
+        sts,
+        hl,
+        gl,
+        poTokenProvider,
+      });
+    } catch (err) {
+      if (fallbackOnProfileErr && err?.status === 401) {
+        authFallback = 'guest';
+        authFallbackReason = 'LOGIN_REQUIRED';
+        return null;
+      }
+      throw err;
+    }
+    if (
+      fallbackOnProfileErr &&
+      isNonAgeLoginRequired(tvData?.playabilityStatus, videoId)
+    ) {
+      authFallback = 'guest';
+      authFallbackReason = 'LOGIN_REQUIRED';
+      lastPlayability = tvData.playabilityStatus;
+      return null;
+    }
     const res = await tryExtractLiveCandidate(tvData, {
       videoId,
       requestedItag,
@@ -666,10 +755,55 @@ async function resolveLiveContext(videoIdOrQuery, options = {}) {
       isGuest: true,
       profileId: null,
       signal,
+      authFallback,
+      authFallbackReason,
     });
     if (res.ok) return res.context;
     if (res.notLive) sawNotLive = true;
     if (res.playabilityStatus) lastPlayability = res.playabilityStatus;
+    return null;
+  };
+
+  const tryFallbackProfiles = async () => {
+    if (fallbackProfileIds.length === 0) return null;
+    const sts = await getStsQuiet();
+    for (const fbProfileId of fallbackProfileIds) {
+      let fbAuth = null;
+      try {
+        fbAuth = await resolveAuthToken({
+          profileId: fbProfileId,
+          profileStore: opts.profileStore,
+          fallbackToGuest: false,
+          fallbackToGuestOnProfileError: true,
+        });
+      } catch (e) {
+        continue;
+      }
+      if (!fbAuth?.accessToken) continue;
+      try {
+        const tvData = await fetchTvPlayer(videoId, {
+          guest: false,
+          accessToken: fbAuth.accessToken,
+          sts,
+          hl,
+          gl,
+          poTokenProvider,
+        });
+        const res = await tryExtractLiveCandidate(tvData, {
+          videoId,
+          requestedItag,
+          allowVod,
+          isGuest: false,
+          profileId: fbAuth.profileId || fbProfileId,
+          signal,
+          authFallback: 'profile',
+          authFallbackReason: 'GUEST_LOGIN_REQUIRED',
+        });
+        if (res.ok) return res.context;
+      } catch (e) {
+        continue;
+      }
+    }
     return null;
   };
 
@@ -704,6 +838,13 @@ async function resolveLiveContext(videoIdOrQuery, options = {}) {
       } catch (err) {
         lastError = err;
       }
+      if (
+        fallbackProfileIds.length > 0 &&
+        isNonAgeLoginRequired(lastPlayability, videoId)
+      ) {
+        const rescued = await tryFallbackProfiles();
+        if (rescued) return rescued;
+      }
     }
   } else {
     try {
@@ -719,6 +860,14 @@ async function resolveLiveContext(videoIdOrQuery, options = {}) {
         videoId,
         reason: 'Video is not an active livestream',
       });
+    }
+
+    if (
+      fallbackProfileIds.length > 0 &&
+      isNonAgeLoginRequired(lastPlayability, videoId)
+    ) {
+      const rescued = await tryFallbackProfiles();
+      if (rescued) return rescued;
     }
 
     const iosCls = lastPlayability
@@ -771,6 +920,24 @@ function buildSegmentUrl(baseUrl, seq) {
 function watchLive(videoIdOrQuery, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const timeoutMs = clampTimeoutMs(opts.timeoutMs);
+  const maxTransientRetries = clampInt(
+    opts.maxTransientRetries,
+    DEFAULT_MAX_TRANSIENT_RETRIES,
+    1,
+    30
+  );
+  const maxRetryBackoffMs = clampInt(
+    opts.maxRetryBackoffMs,
+    DEFAULT_MAX_RETRY_BACKOFF_MS,
+    500,
+    30000
+  );
+  const maxRefreshCount = clampInt(
+    opts.maxRefreshCount,
+    DEFAULT_MAX_REFRESH_COUNT,
+    1,
+    20
+  );
   const highWaterMark =
     Number(opts.highWaterMark) > 0
       ? Math.floor(Number(opts.highWaterMark))
@@ -927,7 +1094,7 @@ function watchLive(videoIdOrQuery, options = {}) {
 
   async function refreshSessionUrl(resetSeqToHead) {
     if (!session || aborted || ended) return 'ABORTED';
-    if (session.consecutiveRefreshes >= MAX_CONSECUTIVE_REFRESHES) {
+    if (session.consecutiveRefreshes >= maxRefreshCount) {
       return 'EXHAUSTED';
     }
     session.consecutiveRefreshes++;
@@ -944,7 +1111,6 @@ function watchLive(videoIdOrQuery, options = {}) {
       session.ctx = freshCtx;
       session.streamUrl = freshCtx.streamUrl;
       session.gapRetries = 0;
-      session.errorCount = 0;
       if (resetSeqToHead) {
         session.nextSeq = null;
       }
@@ -1020,29 +1186,55 @@ function watchLive(videoIdOrQuery, options = {}) {
     scheduleRetry(delayMs);
   }
 
-  async function handleTransientFailure(err, timedOut) {
+  async function handleTransientFailure(err, timedOut, reason) {
     if (!session || aborted || ended) return;
     session.errorCount++;
-    if (session.errorCount === 3) {
+    const retryReason =
+      reason ||
+      (timedOut
+        ? 'timeout'
+        : err?.code || err?.message || 'network');
+    if (
+      session.errorCount % 3 === 0 &&
+      session.consecutiveRefreshes < maxRefreshCount
+    ) {
       const outcome = await refreshSessionUrl(false);
       if (outcome === 'ABORTED' || outcome === 'FATAL') return;
       if (outcome === 'ENDED') {
         finishStream();
         return;
       }
-      if (outcome === 'OK') {
+      if (
+        outcome === 'OK' &&
+        session.errorCount <= maxTransientRetries
+      ) {
+        stream.emit('retry', {
+          attempt: session.errorCount,
+          delayMs: 0,
+          reason: retryReason,
+        });
         schedulePump();
         return;
       }
     }
-    if (session.errorCount > MAX_TRANSIENT_ERRORS) {
+    if (session.errorCount > maxTransientRetries) {
       const msg = timedOut
         ? `Live segment timeout for ${session.videoId}`
         : err?.message || `Live fetch error for ${session.videoId}`;
-      stream.destroy(err instanceof Error && !timedOut ? err : new Error(msg));
+      stream.destroy(
+        err instanceof Error && !timedOut ? err : new Error(msg)
+      );
       return;
     }
-    const delayMs = Math.min(5000, 500 * session.errorCount);
+    const delayMs = computeLiveRetryDelayMs(
+      session.errorCount,
+      maxRetryBackoffMs
+    );
+    stream.emit('retry', {
+      attempt: session.errorCount,
+      delayMs,
+      reason: retryReason,
+    });
     scheduleRetry(delayMs);
   }
 
@@ -1085,7 +1277,16 @@ function watchLive(videoIdOrQuery, options = {}) {
       if (!resp.ok) {
         cancelBodyQuietly(resp);
         const httpErr = new Error(`Live segment HTTP ${status}`);
-        return { action: 'transient', err: httpErr, timedOut: false };
+        httpErr.status = status;
+        if (isTransientHttpStatus(status)) {
+          return {
+            action: 'transient',
+            err: httpErr,
+            timedOut: false,
+            reason: `HTTP_${status}`,
+          };
+        }
+        return { action: 'fatal', err: httpErr };
       }
 
       const respSeq = parseSeqHeader(resp.headers, 'x-sequence-num');
@@ -1153,10 +1354,23 @@ function watchLive(videoIdOrQuery, options = {}) {
     } catch (err) {
       if (aborted || ended) return { action: 'stop' };
       if (timedOut) {
-        return { action: 'transient', err, timedOut: true };
+        return {
+          action: 'transient',
+          err,
+          timedOut: true,
+          reason: 'timeout',
+        };
+      }
+      if (isTransientNetworkError(err)) {
+        return {
+          action: 'transient',
+          err,
+          timedOut: false,
+          reason: err?.code || err?.message || 'network',
+        };
       }
       if (err?.name !== 'AbortError') {
-        return { action: 'transient', err, timedOut: false };
+        return { action: 'fatal', err };
       }
       return { action: 'stop' };
     } finally {
@@ -1186,6 +1400,10 @@ function watchLive(videoIdOrQuery, options = {}) {
       if (!pausedByBackpressure) schedulePump();
       return;
     }
+    if (step.action === 'fatal') {
+      stream.destroy(step.err);
+      return;
+    }
     if (step.action === 'authExpiry') {
       await handleAuthOrExpiryStatus(step.status);
       return;
@@ -1195,7 +1413,11 @@ function watchLive(videoIdOrQuery, options = {}) {
       return;
     }
     if (step.action === 'transient') {
-      await handleTransientFailure(step.err, step.timedOut);
+      await handleTransientFailure(
+        step.err,
+        step.timedOut,
+        step.reason
+      );
     }
   }
 

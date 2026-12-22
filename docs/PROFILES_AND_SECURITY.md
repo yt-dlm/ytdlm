@@ -54,7 +54,7 @@ const pending = await store.startProfileLogin({
   ownerUserId: 'user_alice', // optional; enables deleteOwnProfile() for this user
 });
 
-console.log(`Go to ${pending.verificationUrl} and enter code: ${pending.userCode}`);
+console.log(`Go to ${pending.activateUrl} (or ${pending.verificationUrl}) and enter code: ${pending.userCode}`);
 
 // Step 2: Poll until the user authorizes (supports AbortSignal and maxWaitSec)
 const profile = await store.completeProfileLogin(pending, {
@@ -87,13 +87,13 @@ ytdlm profile delete --owner user_alice studio_main
 ### Over HTTP (when `allowMutations` + `apiKey` are enabled)
 
 ```bash
-# 1. Start login — returns an opaque loginId, userCode, and verificationUrl
+# 1. Start login — returns an opaque loginId, userCode, verificationUrl, and activateUrl
 curl -X POST http://127.0.0.1:8787/profiles/login/start \
   -H "X-API-Key: $YTDLM_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"label":"Studio Account","ownerUserId":"user_alice"}'
 
-# 2. After user authorizes at https://www.google.com/device, complete login
+# 2. After user authorizes at https://www.youtube.com/activate (or https://www.google.com/device), complete login
 curl -X POST http://127.0.0.1:8787/profiles/login/complete \
   -H "X-API-Key: $YTDLM_API_KEY" \
   -H "Content-Type: application/json" \
@@ -263,12 +263,44 @@ When letting end users log out or delete their own linked account, **always call
 - If `profileId` is omitted, `deleteOwnProfile(userId)` deletes the user's mapped profile (or their sole owned profile) only if they own it.
 - Deleting their own profile also cascades removal of their mapping and lock, so even under `singleProfilePerUser: true` a user can cleanly log out and log into a new account.
 
-### Token Refresh, Revocation & Guest Fallback
+### Token Refresh, Revocation & Guest Fallback (`fallbackToGuestOnProfileError`)
 
 - Concurrent calls to `getValidAccessTokenForProfile(profileId)` are deduplicated per profile so only one OAuth refresh request is sent at a time.
 - If Google responds with `invalid_grant` or `unauthorized_client`, the profile is marked `status: 'revoked'` and `PROFILE_TOKEN_REVOKED` is thrown.
-- Use `resolveAccessToken({ profileId, userId, fallbackToGuest: true })` to gracefully fall back to Guest mode while surfacing `fallbackReason: 'PROFILE_TOKEN_REVOKED'` so your app can notify the user.
-- Use `checkProfileHealth(profileId)` (or `ytdlm profile health <id>`) to verify token health without exposing secrets.
+- Pass **`fallbackToGuestOnProfileError: true`** (CLI `--guest-fallback`, HTTP `?guestFallback=1`, or server-wide `startServer({ fallbackToGuestOnProfileError: true })`) so playback degrades cleanly to anonymous Guest mode (`itag 251`) instead of aborting when a requested profile fails due to:
+  - `PROFILE_NOT_FOUND`, `PROFILE_TOKEN_REVOKED`, `DECRYPTION_FAILED`, `INVALID_PROFILE_ID`, or an unmapped `userId`
+  - An authenticated InnerTube HTTP `401` or non-age `LOGIN_REQUIRED` response from YouTube
+- When fallback triggers, resolved contexts (`resolveSabrContext`, `resolveMediaFormats`, `getRelatedVideos`, `resolveLiveContext`, `streamAudio`, `createOpusFrameStream`) carry `authFallback: 'guest'` and `authFallbackReason` (e.g. `PROFILE_NOT_FOUND`, `PROFILE_TOKEN_REVOKED`, `LOGIN_REQUIRED`). HTTP endpoints surface the same metadata via **`X-Auth-Fallback`** and **`X-Auth-Fallback-Reason`** headers (and `authFallback` / `authFallbackReason` fields in `/info`, `/formats`, and `/related` JSON bodies).
+- You can also inspect token status explicitly via `checkProfileHealth(profileId)`, `ytdlm profile health <id>`, or `GET /profiles/:id/health` without exposing credentials.
+
+### Guest Anti-Bot Mitigation (`poTokenProvider` & `guestFallbackProfileId`)
+
+Datacenter IPs can occasionally trigger anonymous Guest `LOGIN_REQUIRED` checks from YouTube. `ytdlm` provides three layers of defense while keeping `sabrContextCache` keys strictly isolated per auth and fallback mode:
+
+1. **Automatic Guest `visitorData` rotation**: When anonymous Guest hits a non-age `LOGIN_REQUIRED` response, `ytdlm` evicts the flagged `visitorData` from the Guest pool, waits a short cooldown (`2000ms`), fetches a fresh `visitorData`, and retries Guest once automatically.
+2. **Proof-of-Origin token hook (`setPoTokenProvider` / `options.poTokenProvider`)**: Register a global or per-call sync/async callback `({ visitorData, videoId }) => poToken`. Returned tokens are validated (non-empty string `< 2048` chars; callback errors are caught safely) and attached to `payload.serviceIntegrityDimensions = { poToken }` on TV InnerTube player requests. Pass `setPoTokenProvider(null)` to clear.
+3. **Fallback rescue profile (`guestFallbackProfileId` / `YTDLM_GUEST_FALLBACK_PROFILE`)**: Pass a stored profile ID or array of profile IDs via `options.guestFallbackProfileId` (or configure `YTDLM_GUEST_FALLBACK_PROFILE` in the environment). If anonymous Guest still fails with non-age `LOGIN_REQUIRED`, `ytdlm` tries each configured rescue profile in order and returns `isGuest: false`, `mode: 'TV_AUTH_SABR_<itag>'`, `authFallback: 'profile'`, `authFallbackReason: 'GUEST_LOGIN_REQUIRED'`, and `profileId` (never triggered for age-restricted tracks).
+
+```javascript
+const { setPoTokenProvider, streamAudio } = require('@ytdlm/ytdlm');
+
+// Optional global Proof-of-Origin token hook
+setPoTokenProvider(async ({ visitorData, videoId }) => {
+  return await fetchPoTokenFromYourGenerator(visitorData, videoId);
+});
+
+const stream = streamAudio('aqz-KE-bpKQ', {
+  userId: 'user_alice',
+  fallbackToGuestOnProfileError: true,    // profile error -> Guest fallback
+  guestFallbackProfileId: ['prof_rescue'], // Guest LOGIN_REQUIRED -> rescue profile
+});
+
+stream.on('info', info => {
+  if (info.authFallback) {
+    console.warn(`Auth fallback active: ${info.authFallback} (${info.authFallbackReason})`);
+  }
+});
+```
 
 ---
 
@@ -310,16 +342,19 @@ const server = await startServer({
   host: '127.0.0.1',
   allowMutations: true,
   apiKey: process.env.YTDLM_API_KEY,
+  fallbackToGuestOnProfileError: false, // overridable per request with ?guestFallback=1
+  guestFallbackProfileId: null,         // optional rescue profile ID(s) on Guest LOGIN_REQUIRED
+  poTokenProvider: null,                // optional ({ visitorData, videoId }) => poToken
 });
 ```
 
-Or via environment variables:
+Or via environment variables / CLI flags:
 
 ```bash
 # PowerShell
 $env:YTDLM_ALLOW_MUTATIONS = "1"
 $env:YTDLM_API_KEY = "strong-random-secret"
-ytdlm serve --port 8787 --host 127.0.0.1
+ytdlm serve --port 8787 --host 127.0.0.1 --allow-mutations
 ```
 
 Built-in protections on the HTTP gateway:
@@ -329,14 +364,22 @@ Built-in protections on the HTTP gateway:
 - **Masked 500 errors**: internal stack traces and file paths are never leaked to HTTP clients.
 - **Lazy initialization**: `ProfileStore` and `QueueManager` are only instantiated when a route actually needs them, and cleaned up on `server.close()`.
 
+### Observability (`GET /health` & `GET /metrics`)
+
+Both `/health` and `/metrics` are read-only (and protected by `YTDLM_API_KEY` whenever an API key is configured):
+- **`GET /health`** returns `ok`, `service`, `version`, `endpoints`, `activeStreams`, `maxConcurrentStreams`, `uptimeSec`, `memoryRssBytes`, and `cacheStats` (`context` and `decipher` LRU hit/miss stats).
+- **`GET /metrics`** returns `ok`, `version`, `uptimeSec`, `activeStreams`, `maxConcurrentStreams`, `memoryRssBytes`, `heapUsedBytes`, `cacheStats` (`context`, `decipher`), `profiles` (`ProfileStore.getStats()` aggregate counts only—zero tokens, and strictly `null` if `ProfileStore` has not been touched so SQLite remains lazy), and `activeQueues`.
+
 ### Mutating & Management Endpoints (Require `allowMutations` + `apiKey`)
 
 | Method & Path | Purpose |
 | :--- | :--- |
 | `GET /profiles` | List stored profiles (optional `?ownerUserId=...`; safe metadata only) |
-| `POST /profiles/login/start` | Start TV device-code login (`{ profileId?, label?, ownerUserId? }`) -> `201` with `loginId`, `userCode`, `verificationUrl` |
+| `GET /profiles/:id/health` | Check OAuth token health (`{ profileId, ok, status, expiresAt, errorCode }`; `404` if missing) |
+| `POST /profiles/login/start` | Start TV device-code login (`{ profileId?, label?, ownerUserId? }`) -> `201` with `loginId`, `userCode`, `verificationUrl`, `activateUrl` |
 | `POST /profiles/login/complete` | Finish device-code login (`{ loginId, maxWaitSec? }`) -> `{ profile }` |
 | `DELETE /profiles/:id` | Admin logout/delete (`deleteProfile`) |
+| `GET /users/:userId/profile` | Inspect a user's mapped profile metadata (`{ userId, profile, locked, mappedAt }`, zero tokens; `404 PROFILE_NOT_FOUND` if unmapped) |
 | `DELETE /users/:userId/profile` | Scoped self-service delete (`deleteOwnProfile`, returns `403` on non-owner) |
 | `GET /mappings` | Return `{ singleProfilePerUser, mappings }` |
 | `POST /mappings` | Map user to profile (`{ userId, profileId }`) |
@@ -356,7 +399,7 @@ Built-in protections on the HTTP gateway:
 
 In addition to `ProfileStore` encryption and HTTP fail-closed guards, the rest of `ytdlm` enforces defense-in-depth (see [`SECURITY.md`](../SECURITY.md) for the vulnerability disclosure policy):
 
-- **Zero `child_process` and zero external npm dependencies** in `src/` and `bin/`.
+- **Zero `child_process`, zero `async_hooks`, and zero external npm dependencies** in `src/` and `bin/`.
 - **Isolated V8 VM sandbox (`src/decipher.js`)**: YouTube's `base.js` challenge runs purely in memory with `codeGeneration: { strings: false }` and `microtaskMode: 'afterEvaluate'`, blocking host realm access and disk writes.
-- **Redirect-aware SSRF allowlist (`src/http-safe.js`, `src/protobuf.js`)**: Outbound API, media, subtitle, livestream, and SABR Part 43 redirect URLs must use HTTPS on allowlisted YouTube/Google media hosts—private, loopback, and link-local addresses are blocked.
+- **Redirect-aware SSRF allowlist & zip-bomb cap (`src/http-safe.js`, `src/protobuf.js`)**: Outbound API, media, subtitle, livestream, and SABR Part 43 redirect URLs must use HTTPS on allowlisted YouTube/Google media hosts—private, loopback, and link-local addresses are blocked, and cross-origin redirects strip `authorization`, `proxy-authorization`, and `cookie`. `fetchTextLargeHeaders` supports up to 64 KB response headers (clamped `16 KB..256 KB`) while enforcing `maxBytes` directly on the **decompressed** stream (`gzip`/`deflate`/`br`) with immediate unpipe and destroy on overflow.
 - **Path-traversal & CLI flag-injection guards**: Output templates strip path separators and `..` sequences; SDKs separate positional targets with `--` and reject control characters or leading `-` on option values.

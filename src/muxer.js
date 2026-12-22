@@ -1326,6 +1326,8 @@ function muxFmp4VideoAudio(videoMp4Input, audioMp4Input) {
 
 module.exports = {
   parseWebmContainer,
+  parseBlockFrames,
+  getOpusPacketSamples48k,
   remuxWebmOpusToOggOpus,
   muxWebmVideoAudio,
   muxFmp4VideoAudio,

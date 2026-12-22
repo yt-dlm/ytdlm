@@ -25,7 +25,12 @@ const {
   PlayabilityError,
   extractVideoId,
 } = require('./innertube');
-const { fetchValidated, readResponseBytes } = require('./http-safe');
+const {
+  fetchValidated,
+  readResponseBytes,
+  isTransientNetworkError,
+  isTransientHttpStatus,
+} = require('./http-safe');
 const { pipeSmooth } = require('./smooth-stream');
 
 const SABR_FETCH_TIMEOUT_MS = 20000;
@@ -34,6 +39,41 @@ const MAX_SABR_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_SABR_LOOPS = 2000;
 const MAX_MP4_SEEN_SEQS = 64;
 const DEFAULT_MAX_CONSECUTIVE_SKIPS = 15;
+const DEFAULT_STREAM_TRANSIENT_RETRIES = 12;
+const DEFAULT_DOWNLOAD_TRANSIENT_RETRIES = 8;
+const DEFAULT_MAX_RETRY_BACKOFF_MS = 8000;
+const DEFAULT_MAX_REFRESH_COUNT = 8;
+
+function clampInt(val, fallback, min, max) {
+  if (val === undefined || val === null || val === '') {
+    return fallback;
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function computeRetryDelayMs(
+  attempt,
+  maxBackoffMs = DEFAULT_MAX_RETRY_BACKOFF_MS
+) {
+  const step = Math.max(0, Math.floor(Number(attempt) || 1) - 1);
+  const cap = clampInt(
+    maxBackoffMs,
+    DEFAULT_MAX_RETRY_BACKOFF_MS,
+    500,
+    30000
+  );
+  const base = Math.min(cap, 500 * Math.pow(2, step));
+  const jitter = (step * 37 + 19) % 151;
+  return base + jitter;
+}
+
+function cancelBodyQuietly(resp) {
+  if (resp && resp.body && typeof resp.body.cancel === 'function') {
+    resp.body.cancel().catch(() => {});
+  }
+}
 
 function normalizeSmoothOptions(smooth, speed) {
   if (!smooth) return null;
@@ -57,6 +97,16 @@ function buildResolveOptions(options, extra = null) {
     out.profileStore = src.profileStore;
   }
   if (src.webmOnly !== undefined) out.webmOnly = src.webmOnly;
+  if (src.fallbackToGuestOnProfileError !== undefined) {
+    out.fallbackToGuestOnProfileError =
+      src.fallbackToGuestOnProfileError;
+  }
+  if (src.guestFallbackProfileId !== undefined) {
+    out.guestFallbackProfileId = src.guestFallbackProfileId;
+  }
+  if (src.poTokenProvider !== undefined) {
+    out.poTokenProvider = src.poTokenProvider;
+  }
   if (extra) Object.assign(out, extra);
   return out;
 }
@@ -98,6 +148,24 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   const speed = normalizePlaybackSpeed(options.speed);
   const preservePitch = options.preservePitch !== false;
   const atempoFilter = buildAtempoFilter(speed, { preservePitch });
+  const maxTransientRetries = clampInt(
+    options.maxTransientRetries,
+    DEFAULT_STREAM_TRANSIENT_RETRIES,
+    1,
+    30
+  );
+  const maxRetryBackoffMs = clampInt(
+    options.maxRetryBackoffMs,
+    DEFAULT_MAX_RETRY_BACKOFF_MS,
+    500,
+    30000
+  );
+  const maxRefreshCount = clampInt(
+    options.maxRefreshCount,
+    DEFAULT_MAX_REFRESH_COUNT,
+    1,
+    20
+  );
 
   let session = null;
   let aborted = false;
@@ -121,16 +189,42 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
     infoReject(err);
   };
 
+  function clearRetryTimer() {
+    if (session && session.retryTimer) {
+      clearTimeout(session.retryTimer);
+      session.retryTimer = null;
+    }
+  }
+
+  function scheduleRetry(delayMs) {
+    if (!session || aborted || session.reachedEof) return;
+    clearRetryTimer();
+    session.retryTimer = setTimeout(() => {
+      if (session) session.retryTimer = null;
+      if (
+        !aborted &&
+        !pausedByBackpressure &&
+        session &&
+        !session.reachedEof
+      ) {
+        pump();
+      }
+    }, delayMs);
+  }
+
   const stream = new Readable({
     highWaterMark: options.highWaterMark || 512 * 1024,
     read() {
       if (pausedByBackpressure && session && !aborted) {
         pausedByBackpressure = false;
-        pump();
+        if (!session.retryTimer) {
+          pump();
+        }
       }
     },
     destroy(err, cb) {
       aborted = true;
+      clearRetryTimer();
       if (!infoSettled) {
         const abortErr = err || new Error('Stream destroyed before ready');
         if (!err) abortErr.name = 'AbortError';
@@ -221,7 +315,6 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       session.clientInfoMsg = buildClientInfoMsg(ctx.clientVersion);
       session.decipheredUrl = nextUrl;
       session.playbackCookie = null;
-      session.errorCount = 0;
       session.emptyCount = 0;
       session.dupCount = 0;
       session.redirectCount = 0;
@@ -279,12 +372,17 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         redirectCount: 0,
         refreshCount: 0,
         abortCtrl: null,
+        retryTimer: null,
       };
 
       ctx.speed = speed;
       ctx.preservePitch = preservePitch;
       ctx.atempoFilter = atempoFilter;
       ctx.effectiveDurationMs = Math.round((ctx.durationMs || 0) / speed);
+      if (ctx.authFallback === undefined) ctx.authFallback = null;
+      if (ctx.authFallbackReason === undefined) {
+        ctx.authFallbackReason = null;
+      }
 
       settleInfoResolve(ctx);
       stream.emit('info', ctx);
@@ -296,7 +394,14 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
   }
 
   async function pump() {
-    if (!session || aborted || pausedByBackpressure || session.inFlight || session.reachedEof) {
+    if (
+      !session ||
+      aborted ||
+      pausedByBackpressure ||
+      session.inFlight ||
+      session.reachedEof ||
+      session.retryTimer
+    ) {
       return;
     }
 
@@ -367,23 +472,56 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         isAllowedSabrRedirectUrl
       );
 
-      if (aborted) return;
+      if (aborted) {
+        cancelBodyQuietly(resp);
+        return;
+      }
       if (!resp.ok) {
+        const status = resp.status;
+        cancelBodyQuietly(resp);
+        const retryable =
+          isTransientHttpStatus(status) || status === 403;
+        if (!retryable) {
+          stream.destroy(
+            new Error(`SABR POST HTTP ${status} for ${session.videoId}`)
+          );
+          return;
+        }
         session.errorCount++;
-        if (session.errorCount >= 3 && (session.refreshCount || 0) < 5) {
+        if (
+          session.errorCount % 3 === 0 &&
+          (session.refreshCount || 0) < maxRefreshCount
+        ) {
           const refreshed = await refreshSabrSession();
           if (aborted) return;
-          if (refreshed) {
+          if (refreshed && session.errorCount <= maxTransientRetries) {
+            stream.emit('retry', {
+              attempt: session.errorCount,
+              delayMs: 0,
+              reason: `HTTP_${status}`,
+            });
             session.inFlight = false;
             setImmediate(pump);
             return;
           }
         }
-        if (session.errorCount >= 6) {
-          throw new Error(`SABR POST HTTP ${resp.status} for ${session.videoId}`);
+        if (session.errorCount > maxTransientRetries) {
+          stream.destroy(
+            new Error(`SABR POST HTTP ${status} for ${session.videoId}`)
+          );
+          return;
         }
+        const delayMs = computeRetryDelayMs(
+          session.errorCount,
+          maxRetryBackoffMs
+        );
+        stream.emit('retry', {
+          attempt: session.errorCount,
+          delayMs,
+          reason: `HTTP_${status}`,
+        });
         session.inFlight = false;
-        setTimeout(pump, 250);
+        scheduleRetry(delayMs);
         return;
       }
 
@@ -413,21 +551,39 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       if (demuxed.segments.length === 0) {
         if (demuxed.sabrError) {
           session.errorCount++;
-          if (session.errorCount >= 3 && (session.refreshCount || 0) < 5) {
+          if (
+            session.errorCount % 3 === 0 &&
+            (session.refreshCount || 0) < maxRefreshCount
+          ) {
             const refreshed = await refreshSabrSession();
             if (aborted) return;
-            if (refreshed) {
+            if (refreshed && session.errorCount <= maxTransientRetries) {
+              stream.emit('retry', {
+                attempt: session.errorCount,
+                delayMs: 0,
+                reason: 'SABR_ERROR',
+              });
               session.inFlight = false;
               setImmediate(pump);
               return;
             }
           }
-          if (session.errorCount >= 6) {
-            throw new Error(`SABR UMP SabrError (part 43) on ${session.videoId}`);
+          if (session.errorCount > maxTransientRetries) {
+            stream.destroy(
+              new Error(`SABR UMP SabrError on ${session.videoId}`)
+            );
+            return;
           }
-          if (!aborted && !pausedByBackpressure && !session.reachedEof) {
-            setTimeout(pump, 200);
-          }
+          const delayMs = computeRetryDelayMs(
+            session.errorCount,
+            maxRetryBackoffMs
+          );
+          stream.emit('retry', {
+            attempt: session.errorCount,
+            delayMs,
+            reason: 'SABR_ERROR',
+          });
+          scheduleRetry(delayMs);
           return;
         }
         session.emptyCount = (session.emptyCount || 0) + 1;
@@ -452,11 +608,12 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
           }
         }
         if (session.emptyCount >= 5) {
-          throw new Error(`Empty SABR response for ${session.videoId}`);
+          stream.destroy(
+            new Error(`Empty SABR response for ${session.videoId}`)
+          );
+          return;
         }
-        if (!aborted && !pausedByBackpressure && !session.reachedEof) {
-          setTimeout(pump, 150);
-        }
+        scheduleRetry(150);
         return;
       } else if (session.isMp4) {
         session.errorCount = 0;
@@ -576,21 +733,44 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
         }
       }
     } catch (err) {
-      if (timedOut && !aborted) {
+      if (!aborted && (timedOut || isTransientNetworkError(err))) {
         session.errorCount++;
-        if (session.errorCount >= 3 && (session.refreshCount || 0) < 5) {
+        const reason = timedOut
+          ? 'timeout'
+          : err?.code || err?.message || 'timeout';
+        if (
+          session.errorCount % 3 === 0 &&
+          (session.refreshCount || 0) < maxRefreshCount
+        ) {
           const refreshed = await refreshSabrSession();
           if (aborted) return;
-          if (refreshed) {
+          if (refreshed && session.errorCount <= maxTransientRetries) {
+            stream.emit('retry', {
+              attempt: session.errorCount,
+              delayMs: 0,
+              reason,
+            });
             setImmediate(pump);
             return;
           }
         }
-        if (session.errorCount >= 6) {
-          stream.destroy(new Error(`SABR POST timeout for ${session.videoId}`));
+        if (session.errorCount > maxTransientRetries) {
+          const finalErr = timedOut
+            ? new Error(`SABR POST timeout for ${session.videoId}`)
+            : err;
+          stream.destroy(finalErr);
           return;
         }
-        setTimeout(pump, 250);
+        const delayMs = computeRetryDelayMs(
+          session.errorCount,
+          maxRetryBackoffMs
+        );
+        stream.emit('retry', {
+          attempt: session.errorCount,
+          delayMs,
+          reason,
+        });
+        scheduleRetry(delayMs);
         return;
       }
       if (!aborted && err?.name !== 'AbortError') {
@@ -605,13 +785,20 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
       }
     }
 
-    if (!aborted && !pausedByBackpressure && session && !session.reachedEof) {
+    if (
+      !aborted &&
+      !pausedByBackpressure &&
+      session &&
+      !session.reachedEof &&
+      !session.retryTimer
+    ) {
       setImmediate(pump);
     }
   }
 
   function finishStream() {
     if (!session || session.reachedEof || aborted) return;
+    clearRetryTimer();
     session.reachedEof = true;
     if (!session.isMp4) {
       assembler.flush();
@@ -661,10 +848,32 @@ function createSabrAudioStream(videoIdOrQuery, options = {}) {
  * init + media segments in sequence order and writes a .m4a file.
  */
 async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}) {
+  const maxTransientRetries = clampInt(
+    options.maxTransientRetries,
+    DEFAULT_DOWNLOAD_TRANSIENT_RETRIES,
+    1,
+    30
+  );
+  const maxRetryBackoffMs = clampInt(
+    options.maxRetryBackoffMs,
+    DEFAULT_MAX_RETRY_BACKOFF_MS,
+    500,
+    30000
+  );
+  const maxRefreshCount = clampInt(
+    options.maxRefreshCount,
+    DEFAULT_MAX_REFRESH_COUNT,
+    1,
+    20
+  );
   const ctx = await resolveSabrContext(
     videoIdOrQuery,
     buildResolveOptions(options)
   );
+  if (ctx.authFallback === undefined) ctx.authFallback = null;
+  if (ctx.authFallbackReason === undefined) {
+    ctx.authFallbackReason = null;
+  }
   const ustreamerBytes = pbDecodeBase64ToU8(ctx.ustreamerConfig);
   if (!ustreamerBytes || ustreamerBytes.length < 16) {
     throw new Error('Invalid ustreamerConfig bytes in SABR context');
@@ -718,7 +927,42 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     errorCount: 0,
     emptyCount: 0,
     redirectCount: 0,
+    refreshCount: 0,
   };
+
+  async function refreshDownloadSession() {
+    try {
+      const nextCtx = await resolveSabrContext(
+        ctx.videoId,
+        buildResolveOptions(options, {
+          itag: ctx.itag,
+          forceRefresh: true,
+        })
+      );
+      const nextUst = pbDecodeBase64ToU8(nextCtx.ustreamerConfig);
+      if (!nextUst || nextUst.length < 16) return false;
+      if (!isAllowedSabrRedirectUrl(nextCtx.sabrUrl)) return false;
+      const nextUrl = await decipherSabrUrl(nextCtx.sabrUrl);
+      if (!isAllowedSabrRedirectUrl(nextUrl)) return false;
+      session.ustreamerBytes = nextUst;
+      session.fmtMsg = buildFormatIdMsg(
+        nextCtx.itag,
+        nextCtx.format.lastModified,
+        nextCtx.format.xtags
+      );
+      session.clientInfoMsg = buildClientInfoMsg(
+        nextCtx.clientVersion
+      );
+      decipheredUrl = nextUrl;
+      session.playbackCookie = null;
+      session.emptyCount = 0;
+      session.redirectCount = 0;
+      session.refreshCount++;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
 
   const durMs = session.durationMs || 0;
   let completed = false;
@@ -799,22 +1043,64 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
       );
 
       if (!resp.ok) {
-        session.errorCount++;
-        if (session.errorCount >= 4) {
-          throw new Error(`SABR POST HTTP ${resp.status} for ${ctx.videoId}`);
+        const status = resp.status;
+        cancelBodyQuietly(resp);
+        const retryable =
+          isTransientHttpStatus(status) || status === 403;
+        if (!retryable) {
+          throw new Error(
+            `SABR POST HTTP ${status} for ${ctx.videoId}`
+          );
         }
-        await new Promise(r => setTimeout(r, 200));
+        session.errorCount++;
+        if (
+          session.errorCount % 3 === 0 &&
+          session.refreshCount < maxRefreshCount
+        ) {
+          const refreshed = await refreshDownloadSession();
+          if (refreshed && session.errorCount <= maxTransientRetries) {
+            continue;
+          }
+        }
+        if (session.errorCount > maxTransientRetries) {
+          throw new Error(
+            `SABR POST HTTP ${status} for ${ctx.videoId}`
+          );
+        }
+        const delayMs = computeRetryDelayMs(
+          session.errorCount,
+          maxRetryBackoffMs
+        );
+        await new Promise(r => setTimeout(r, delayMs));
         continue;
       }
 
       buf = await readResponseBytes(resp, MAX_SABR_RESPONSE_BYTES);
     } catch (err) {
-      if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      const isTimeout = Boolean(
+        err && (err.name === 'TimeoutError' || err.name === 'AbortError')
+      );
+      if (isTimeout || isTransientNetworkError(err)) {
         session.errorCount++;
-        if (session.errorCount >= 4) {
-          throw new Error(`SABR POST timeout for ${ctx.videoId}`);
+        if (
+          session.errorCount % 3 === 0 &&
+          session.refreshCount < maxRefreshCount
+        ) {
+          const refreshed = await refreshDownloadSession();
+          if (refreshed && session.errorCount <= maxTransientRetries) {
+            continue;
+          }
         }
-        await new Promise(r => setTimeout(r, 250));
+        if (session.errorCount > maxTransientRetries) {
+          throw isTimeout
+            ? new Error(`SABR POST timeout for ${ctx.videoId}`)
+            : err;
+        }
+        const delayMs = computeRetryDelayMs(
+          session.errorCount,
+          maxRetryBackoffMs
+        );
+        await new Promise(r => setTimeout(r, delayMs));
         continue;
       }
       throw err;
@@ -842,10 +1128,23 @@ async function downloadSabrAudio(videoIdOrQuery, outputPath = null, options = {}
     if (demuxed.segments.length === 0) {
       if (demuxed.sabrError) {
         session.errorCount++;
-        if (session.errorCount >= 4) {
+        if (
+          session.errorCount % 3 === 0 &&
+          session.refreshCount < maxRefreshCount
+        ) {
+          const refreshed = await refreshDownloadSession();
+          if (refreshed && session.errorCount <= maxTransientRetries) {
+            continue;
+          }
+        }
+        if (session.errorCount > maxTransientRetries) {
           throw new Error(`SABR UMP SabrError on ${ctx.videoId}`);
         }
-        await new Promise(r => setTimeout(r, 200));
+        const delayMs = computeRetryDelayMs(
+          session.errorCount,
+          maxRetryBackoffMs
+        );
+        await new Promise(r => setTimeout(r, delayMs));
         continue;
       }
       session.emptyCount = (session.emptyCount || 0) + 1;
@@ -1313,5 +1612,6 @@ module.exports = {
   createContinuousAudioStream,
   streamQueue,
   downloadSabrAudio,
+  computeRetryDelayMs,
 };
 

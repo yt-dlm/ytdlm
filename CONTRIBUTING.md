@@ -22,12 +22,25 @@ To protect the project and all contributors from DMCA notices or copyright claim
 
 ## 2. Technical & Architecture Guidelines
 
-1. **Zero External Dependencies in Core (`src/`)**:
-   - The core engine (`src/*.js` and `bin/ytdlm.js`) must remain **100% free of third-party npm dependencies**, relying solely on built-in Node.js (`>= 18.0.0`) APIs (`fetch`, `stream`, `http`, `vm`, `crypto`, `fs`).
-2. **Strict Guest Session Isolation for `itag 251`**:
-   - Any changes to `src/innertube.js` must preserve strict isolation for `itag 251` (`TV_GUEST_SABR_251` with anonymous Guest `visitorData` and zero account tokens/cookies).
-3. **Constant $O(1)$ Memory in Live Streams**:
-   - Live streaming paths (`createSabrAudioStream`) must never retain emitted media clusters in memory (`retainClusters: false`) and must respect Node.js `Readable` stream backpressure.
+See [`SECURITY.md`](./SECURITY.md) for security controls and vulnerability reporting.
+
+1. **Zero External Dependencies & Node `>= 18` Compatibility**:
+   - The core engine (`src/*.js`, `src/*.mjs`, and `bin/*.js`) must remain **100% free of third-party npm dependencies**, using built-in Node.js (`>= 18.0.0`) APIs only. Do not use `child_process` or `AbortSignal.any`.
+2. **Audio Streaming Backward Compatibility**:
+   - Never break existing real-time audio streaming paths (`streamAudio`, `createSabrAudioStream`, `streamContinuous`, `downloadAudio`, `getInfo`, `GET /stream` default `format=webm`, `ytdlm stream`, `ytdlm <url> -o -`, `ytdlm download -f 251`).
+   - Preserve strict guest session isolation for `itag 251` (`TV_GUEST_SABR_251` with anonymous guest `visitorData` and zero account tokens or cookies). Keep new features additive.
+3. **Bounded `O(1)` Memory & Lazy Loading**:
+   - Live streaming and cache paths (`createSabrAudioStream` and frame/cluster buffers) must bound RAM (`retainClusters: false`, backpressure-aware Node.js streams, and full cleanup on `destroy()`). Keep optional modules lazy-loaded (`0` extra RAM when unused).
+4. **Socket.dev & Supply-Chain Hygiene**:
+   - Every single-line string or template literal in `src/*.js`, `src/*.mjs`, and `bin/*.js` must be `<= 60` characters (enforced by `test/verify.js`).
+   - Do not import `async_hooks` (`Debug access` alert) or `child_process` (`Shell access` alert).
+   - Centralize shared `process.env.*` reads and OAuth URL constants rather than duplicating them across files.
+   - Keep GitHub Actions workflows pinned to full 40-character commit SHAs and preserve npm `--provenance`.
+5. **Writing Style & Neutral Branding**:
+   - Write plain, direct developer English in docs, comments, commit messages, and release notes—no marketing hype or filler.
+   - Keep all code, docs, SDK docstrings, examples, and package keywords neutral as a general-purpose media streaming and downloading engine. Never reference specific third-party chat platforms or bot voice frameworks.
+6. **Security Standards**:
+   - Preserve SSRF redirect host validation (`fetchValidated` / `fetchTextLargeHeaders`), response size caps, AES-256-GCM AAD encryption with `0o600` file permissions, zero token leakage, ownership checks (`deleteOwnProfile`), fail-closed HTTP `allowMutations` + `apiKey`, CLI `--` flag-injection protection, prototype-pollution guards (`Object.create(null)` + reserved-key checks), and pure-realm VM isolation (`strings: false`, `microtaskMode: 'afterEvaluate'`).
 
 ---
 
@@ -35,16 +48,18 @@ To protect the project and all contributors from DMCA notices or copyright claim
 
 1. **Fork & Clone** the repository:
    ```bash
-   git clone https://github.com/ytdlm/ytdlm.git
+   git clone https://github.com/yt-dlm/ytdlm.git
    cd ytdlm
    ```
-2. **Run the Verification Suite**:
-   Before submitting a Pull Request, ensure all metadata, live streaming Time-to-First-Byte, and HTTP server checks pass:
+2. **Run Verification & Security Checks**:
+   Before opening a Pull Request, run the verification suite and check any SDKs you touched:
    ```bash
    npm test
+   npm pack --dry-run
    ```
+   When modifying SDKs or preparing a release, also verify Python (`python -m py_compile sdks/python/ytdlm.py`), Java (`javac -Xlint:all sdks/java/YtdlmClient.java`), and Rust (`cargo test` in `sdks/rust`), keep versions aligned across `package.json`, `sdks/python/pyproject.toml`, `sdks/java/pom.xml`, `sdks/rust/Cargo.toml`, and `test/verify.js`, audit your diff against [`SECURITY.md`](./SECURITY.md), and remove temporary artifacts (`sdks/rust/target`, `sdks/rust/Cargo.lock`, `__pycache__`, `*.tgz`, `.class` files).
 3. **Commit Messages**:
-   Use clear, concise English commit messages (e.g., `fix(protobuf): follow UMP part 43 SabrRedirect URLs`, `feat(sdk-rust): add loop parameter to spawn_stream`).
+   Use clear, plain English commit messages (e.g., `fix(protobuf): follow UMP part 43 SabrRedirect URLs`, `feat(sdk-rust): add loop parameter to spawn_stream`).
 
 ---
 

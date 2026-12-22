@@ -52,12 +52,51 @@ function parseStrictInt(raw, flagName, min, max) {
   return n;
 }
 
+function parseStrictFloat(raw, flagName, min, max) {
+  const s = String(raw).trim().replace(',', '.');
+  if (!/^\d+(?:\.\d+)?$/.test(s)) {
+    throw new Error(`Invalid number for ${flagName}: ${raw}`);
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    throw new Error(`Out of range for ${flagName}: ${raw}`);
+  }
+  return n;
+}
+
 function buildAuthStreamOpts(args) {
   const opts = {};
   if (args.profile) opts.profileId = args.profile;
   if (args.user) opts.userId = args.user;
   if (args.webmOnly) opts.webmOnly = true;
+  if (args.guestFallback) {
+    opts.fallbackToGuestOnProfileError = true;
+  }
   return opts;
+}
+
+function buildCliSmoothOption(args) {
+  if (!args.smooth) return false;
+  if (
+    args.smoothHeadroom === null &&
+    args.smoothMaxSpeed === null
+  ) {
+    return true;
+  }
+  const opts = {};
+  if (args.smoothHeadroom !== null) {
+    opts.headroom = args.smoothHeadroom;
+  }
+  if (args.smoothMaxSpeed !== null) {
+    opts.maxSpeed = args.smoothMaxSpeed;
+  }
+  return opts;
+}
+
+function buildRetryOpts(args) {
+  return args.maxRetries !== null
+    ? { maxTransientRetries: args.maxRetries }
+    : {};
 }
 
 function printHelp() {
@@ -119,6 +158,13 @@ function printHelp() {
     '  --profile <id>         Use stored auth profile',
     '  --user <id>            Resolve mapped user profile',
     '  --smooth               Smooth paced media output',
+    '  --smooth-headroom <f>  Smooth headroom (1.0..4.0)',
+    '  --smooth-max-speed <f> Smooth max speed (0.1..4.0)',
+    '  --opus-frames          Stream framed Opus packets',
+    '  --max-buffer-sec <n>   Opus frame cache (5..600s)',
+    '  --max-retries <n>      Max transient retries (1..30)',
+    '  --guest-fallback       Fallback to Guest on err',
+    '  --allow-mutations      Enable HTTP admin mutations',
     '  --webm-only            Force WebM/Opus audio only',
     '  --personalized         Use profile recs in queue',
     '  --no-personalized      Disable profile recs',
@@ -201,6 +247,13 @@ function parseArgs(argv) {
     getFilename: false,
     skipDownload: false,
     guest: false,
+    guestFallback: false,
+    opusFrames: false,
+    maxBufferSec: null,
+    smoothHeadroom: null,
+    smoothMaxSpeed: null,
+    maxRetries: null,
+    allowMutations: false,
     loop: false,
     startMs: 0,
     speed: 1.0,
@@ -301,6 +354,12 @@ function parseArgs(argv) {
       args.listFormats = true;
     } else if (a === '--guest') {
       args.guest = true;
+    } else if (a === '--guest-fallback') {
+      args.guestFallback = true;
+    } else if (a === '--opus-frames') {
+      args.opusFrames = true;
+    } else if (a === '--allow-mutations') {
+      args.allowMutations = true;
     } else if (a === '--smooth') {
       args.smooth = true;
     } else if (a === '--webm-only') {
@@ -365,6 +424,24 @@ function parseArgs(argv) {
       args.id = takeVal(a);
     } else if (a === '--max-size') {
       args.maxSize = parseStrictInt(takeVal(a), a, 0, 10000);
+    } else if (a === '--max-buffer-sec') {
+      args.maxBufferSec = parseStrictInt(takeVal(a), a, 5, 600);
+    } else if (a === '--smooth-headroom') {
+      args.smoothHeadroom = parseStrictFloat(
+        takeVal(a),
+        a,
+        1.0,
+        4.0
+      );
+    } else if (a === '--smooth-max-speed') {
+      args.smoothMaxSpeed = parseStrictFloat(
+        takeVal(a),
+        a,
+        0.1,
+        4.0
+      );
+    } else if (a === '--max-retries') {
+      args.maxRetries = parseStrictInt(takeVal(a), a, 1, 30);
     } else if (a === '-f' || a === '--format' || a === '--itag') {
       const val = takeVal(a);
       args.formatExpr = val;
@@ -439,7 +516,7 @@ function parseArgs(argv) {
       args.command = 'formats';
     } else if (args.json && !hasAnyGetFlag(args) && !args.skipDownload) {
       args.command = 'info';
-    } else if (args.output === '-') {
+    } else if (args.output === '-' || args.opusFrames) {
       args.command = 'stream';
     } else if (args.positional.length > 0) {
       args.command = 'download';
@@ -672,6 +749,7 @@ async function runAudioDownload(target, args, log) {
   const passPath = wantRemux ? null : outTarget;
   const res = await downloadAudio(target, passPath, {
     ...authOpts,
+    ...buildRetryOpts(args),
     itag: args.itag,
     guest: args.guest,
     speed: args.speed,
@@ -886,10 +964,13 @@ async function runProfileCommand(args, log) {
         label: args.label || undefined,
         ownerUserId: args.owner || null,
       });
+      const activateUrl =
+        pending.activateUrl || 'https://www.youtube.com/activate';
       const out = args.json ? log : msg => console.log(msg);
       out('\n=== YouTube Profile OAuth Login ===');
       out(`Profile ID  : ${pending.profileId}`);
       out(`1. Open URL : ${pending.verificationUrl}`);
+      out(`   Activate : ${activateUrl}`);
       out(`2. Enter Code: ${pending.userCode}`);
       out('Waiting for authorization...');
       const profile = await store.completeProfileLogin(pending);
@@ -1170,11 +1251,15 @@ async function runQueueCommand(args, log) {
       tracks: [qTarget],
     });
     const qStream = ytdlm.streamQueue(queue, {
+      ...buildRetryOpts(args),
+      ...(args.guestFallback
+        ? { fallbackToGuestOnProfileError: true }
+        : {}),
       itag: args.itag,
       guest: args.guest,
       speed: args.speed,
       preservePitch: args.preservePitch,
-      smooth: args.smooth,
+      smooth: buildCliSmoothOption(args),
       webmOnly: args.webmOnly,
     });
     qStream.on('trackStart', ctx => {
@@ -1197,9 +1282,10 @@ async function runWatchLiveCommand(target, args, log) {
   const outPath = args.output || '-';
   const live = ytdlm.watchLive(target, {
     ...buildAuthStreamOpts(args),
+    ...buildRetryOpts(args),
     itag: args.itag,
     guest: args.guest,
-    smooth: args.smooth,
+    smooth: buildCliSmoothOption(args),
   });
   if (typeof live.getInfo === 'function') {
     live.getInfo().catch(() => {});
@@ -1303,9 +1389,15 @@ async function main() {
       const srvOpts = {};
       if (args.port !== undefined) srvOpts.port = args.port;
       if (args.host !== undefined) srvOpts.host = args.host;
+      if (args.allowMutations) srvOpts.allowMutations = true;
+      if (args.guestFallback) {
+        srvOpts.fallbackToGuestOnProfileError = true;
+      }
       const srv = await startServer(srvOpts);
+      const opusQs = 'v=aqz-KE-bpKQ&format=opus-frames';
       log(`[ytdlm] Server listening on ${srv.url}`);
       log(`  - Stream   : ${srv.url}/stream?v=aqz-KE-bpKQ`);
+      log(`  - OpusFrame: ${srv.url}/stream?${opusQs}`);
       log(`  - WatchLive: ${srv.url}/watchlive?v=<live_id>`);
       log(`  - Related  : ${srv.url}/related?v=aqz-KE-bpKQ`);
       log(`  - Info     : ${srv.url}/info?v=aqz-KE-bpKQ`);
@@ -1313,6 +1405,7 @@ async function main() {
       log(`  - Playlist : ${srv.url}/playlist?list=<id>`);
       log(`  - Subtitles: ${srv.url}/subtitles?v=jNQXAC9IVRw`);
       log(`  - Search   : ${srv.url}/search?q=Big+Buck+Bunny`);
+      log(`  - Metrics  : ${srv.url}/metrics`);
       return;
     }
 
@@ -1455,6 +1548,12 @@ async function main() {
         audio_channels: info.channels,
         isGuest: info.isGuest,
         profileId: info.profileId || null,
+        ...(info.authFallback
+          ? {
+              authFallback: info.authFallback,
+              authFallbackReason: info.authFallbackReason || null,
+            }
+          : {}),
         mode: info.mode,
         speed: info.speed,
         preservePitch: info.preservePitch,
@@ -1467,15 +1566,60 @@ async function main() {
 
     if (args.command === 'stream') {
       const outPath = args.output || '-';
+      if (args.opusFrames) {
+        const opusStream = ytdlm.createOpusFrameStream(target, {
+          ...buildAuthStreamOpts(args),
+          ...buildRetryOpts(args),
+          itag: args.itag,
+          guest: args.guest,
+          startTimeMs: args.startMs,
+          maxBufferSec:
+            args.maxBufferSec !== null
+              ? args.maxBufferSec
+              : undefined,
+          paced: false,
+          onProgress(p) {
+            if (!args.quiet && outPath !== '-') {
+              const kb = (p.bytes / 1024).toFixed(0);
+              const stat = `${p.percent}% (${p.frames}f, ${kb} KB)`;
+              process.stderr.write(
+                `\r[ytdlm] opus ${p.itag}: ${stat}`
+              );
+            }
+          },
+        });
+        const wire = ytdlm.createOpusFramesWireTransform({
+          emitControlFrames: true,
+        });
+        if (typeof opusStream.getInfo === 'function') {
+          opusStream.getInfo().catch(() => {});
+        }
+        opusStream.once('info', ctx => {
+          const kbps = Math.round((ctx.bitrate || 0) / 1000);
+          const tag = `${ctx.durationSec}s, itag=${ctx.itag}, ~${kbps}k`;
+          log(`[ytdlm] [opus:${ctx.mode}] "${ctx.title}" (${tag})`);
+        });
+        opusStream.on('error', err => {
+          if (!wire.destroyed) wire.destroy(err);
+        });
+        wire.once('close', () => {
+          if (!opusStream.destroyed) opusStream.destroy();
+        });
+        opusStream.pipe(wire);
+        await pipeStreamToTarget(wire, outPath, args);
+        return;
+      }
+
       const liveStream = streamAudio(target, {
         ...buildAuthStreamOpts(args),
+        ...buildRetryOpts(args),
         itag: args.itag,
         guest: args.guest,
         startTimeMs: args.startMs,
         loop: args.loop,
         speed: args.speed,
         preservePitch: args.preservePitch,
-        smooth: args.smooth,
+        smooth: buildCliSmoothOption(args),
         onProgress(p) {
           if (!args.quiet && outPath !== '-') {
             const kb = (p.bytes / 1024).toFixed(0);

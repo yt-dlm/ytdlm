@@ -12,7 +12,7 @@ const DEFAULT_MAX_BUFFER_BYTES = 1024 * 1024;
 const MIN_SPEED = 0.1;
 const MAX_SPEED = 4.0;
 const MIN_HEADROOM = 1.0;
-const MAX_HEADROOM = 2.5;
+const MAX_HEADROOM = 4.0;
 const MIN_INTERVAL_MS = 10;
 const MAX_INTERVAL_MS = 250;
 const MIN_CHUNK_SIZE = 256;
@@ -105,6 +105,7 @@ class SmoothStreamPacer extends Transform {
    * @param {object} [options]
    * @param {number} [options.bitrate=160000]
    * @param {number|string} [options.speed=1.0]
+   * @param {number|string} [options.maxSpeed]
    * @param {number} [options.headroom=1.20]
    * @param {number} [options.bytesPerSecond]
    * @param {number} [options.intervalMs=20]
@@ -121,6 +122,8 @@ class SmoothStreamPacer extends Transform {
 
     const bitrate = parsePositive(opts.bitrate, DEFAULT_BITRATE);
     const speed = parseSpeed(opts.speed, DEFAULT_SPEED);
+    const maxSpeed = parseSpeed(opts.maxSpeed, null);
+    const effectiveSpeed = Math.max(speed, maxSpeed || speed);
     const headroom = clamp(
       parsePositive(opts.headroom, DEFAULT_HEADROOM),
       MIN_HEADROOM,
@@ -143,7 +146,7 @@ class SmoothStreamPacer extends Transform {
     const explicitBps = parsePositive(opts.bytesPerSecond, null);
     const bytesPerSecond = explicitBps !== null
       ? clamp(Math.round(explicitBps), MIN_EXPLICIT_BPS, MAX_BPS)
-      : computeBytesPerSecond(bitrate, speed, headroom);
+      : computeBytesPerSecond(bitrate, effectiveSpeed, headroom);
 
     const explicitChunkRaw = parsePositive(opts.chunkSize, null);
     const explicitChunkSize = explicitChunkRaw !== null
@@ -168,6 +171,7 @@ class SmoothStreamPacer extends Transform {
 
     this.bitrate = bitrate;
     this.speed = speed;
+    this.maxSpeed = maxSpeed;
     this.headroom = headroom;
     this.intervalMs = intervalMs;
     this.bytesPerSecond = bytesPerSecond;
@@ -208,6 +212,10 @@ class SmoothStreamPacer extends Transform {
     this._underruns = 0;
   }
 
+  _getEffectiveSpeed() {
+    return Math.max(this.speed, this.maxSpeed || this.speed);
+  }
+
   /**
    * Dynamically updates pacing bitrate and optional playback speed.
    *
@@ -223,7 +231,45 @@ class SmoothStreamPacer extends Transform {
     this.speed = parseSpeed(speed, this.speed);
     const nextBps = computeBytesPerSecond(
       this.bitrate,
-      this.speed,
+      this._getEffectiveSpeed(),
+      this.headroom
+    );
+    this._applyRate(nextBps);
+    return this;
+  }
+
+  /**
+   * Dynamically updates playback speed multiplier (0.1..4.0).
+   *
+   * @param {number|string} speed - Playback speed multiplier
+   * @returns {SmoothStreamPacer}
+   */
+  setSpeed(speed) {
+    const parsed = parseSpeed(speed, null);
+    if (parsed === null) return this;
+    this.speed = parsed;
+    const nextBps = computeBytesPerSecond(
+      this.bitrate,
+      this._getEffectiveSpeed(),
+      this.headroom
+    );
+    this._applyRate(nextBps);
+    return this;
+  }
+
+  /**
+   * Dynamically updates throughput headroom multiplier (1.0..4.0).
+   *
+   * @param {number} headroom - Throughput headroom factor
+   * @returns {SmoothStreamPacer}
+   */
+  setHeadroom(headroom) {
+    const parsed = parsePositive(headroom, null);
+    if (parsed === null) return this;
+    this.headroom = clamp(parsed, MIN_HEADROOM, MAX_HEADROOM);
+    const nextBps = computeBytesPerSecond(
+      this.bitrate,
+      this._getEffectiveSpeed(),
       this.headroom
     );
     this._applyRate(nextBps);
@@ -264,6 +310,10 @@ class SmoothStreamPacer extends Transform {
       intervalMs: this.intervalMs,
       chunkSize: this.chunkSize,
       avgPacketBytes,
+      speed: this.speed,
+      maxSpeed: this.maxSpeed,
+      effectiveSpeed: this._getEffectiveSpeed(),
+      headroom: this.headroom,
     };
   }
 
@@ -804,4 +854,8 @@ module.exports = {
   DEFAULT_INTERVAL_MS,
   DEFAULT_PREBUFFER_BYTES,
   DEFAULT_MAX_BUFFER_BYTES,
+  MIN_SPEED,
+  MAX_SPEED,
+  MIN_HEADROOM,
+  MAX_HEADROOM,
 };

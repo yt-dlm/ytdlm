@@ -3,12 +3,14 @@
 const vm = require('vm');
 const {
   fetchValidated,
+  fetchTextLargeHeaders,
   readResponseText,
   isAllowedYouTubeApiUrl,
 } = require('./http-safe');
 
 const PLAYER_HASH_RE = /^[a-zA-Z0-9_-]{8}$/;
 const MAX_PLAYER_JS_BYTES = 10 * 1024 * 1024;
+const MAX_SCRIPT_BYTES = MAX_PLAYER_JS_BYTES;
 
 const WEB_USER_AGENT = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
@@ -17,6 +19,8 @@ const WEB_USER_AGENT = [
 
 const MAX_N_CACHE = 512;
 const nTokenCache = new Map();
+let nCacheHits = 0;
+let nCacheMisses = 0;
 
 let cachedPlayerState = null;
 let loadingPromise = null;
@@ -284,7 +288,11 @@ const BOOTSTRAP_SCRIPT = new vm.Script(VM_BOOTSTRAP_CODE);
 const DECIPHER_SCRIPT = new vm.Script('__decipherN(__inUrl, __inN)');
 
 function getCachedNToken(cacheKey) {
-  if (!nTokenCache.has(cacheKey)) return null;
+  if (!nTokenCache.has(cacheKey)) {
+    nCacheMisses++;
+    return null;
+  }
+  nCacheHits++;
   const val = nTokenCache.get(cacheKey);
   nTokenCache.delete(cacheKey);
   nTokenCache.set(cacheKey, val);
@@ -303,7 +311,24 @@ function setCachedNToken(cacheKey, val) {
 
 function clearDecipherCache() {
   nTokenCache.clear();
+  nCacheHits = 0;
+  nCacheMisses = 0;
   cachedPlayerState = null;
+}
+
+function getDecipherCacheStats() {
+  const total = nCacheHits + nCacheMisses;
+  return {
+    size: nTokenCache.size,
+    maxSize: MAX_N_CACHE,
+    hits: nCacheHits,
+    misses: nCacheMisses,
+    hitRate: total > 0 ? nCacheHits / total : 0,
+    hasPlayerContext: Boolean(cachedPlayerState),
+    playerHash: cachedPlayerState
+      ? cachedPlayerState.playerHash
+      : null,
+  };
 }
 
 function createIsolatedVmContext() {
@@ -329,16 +354,18 @@ async function getPlayerContext(forceRefresh = false) {
     let playerHash = '5203c085';
     try {
       const iframeUrl = 'https://www.youtube.com/iframe_api';
-      const iframeRes = await fetchValidated(
+      const iframeRes = await fetchTextLargeHeaders(
         iframeUrl,
+        isAllowedYouTubeApiUrl,
         {
           headers: { 'User-Agent': WEB_USER_AGENT },
-          signal: AbortSignal.timeout(8000),
-        },
-        isAllowedYouTubeApiUrl
+          timeoutMs: 8000,
+          maxHeaderSize: 65536,
+          maxBytes: MAX_SCRIPT_BYTES,
+        }
       );
       if (iframeRes.ok) {
-        const text = await readResponseText(iframeRes, MAX_PLAYER_JS_BYTES);
+        const text = iframeRes.text || '';
         const m =
           text.match(/player\\\/([a-zA-Z0-9_-]{8})\\\//) ||
           text.match(/player\/([a-zA-Z0-9_-]{8})\//);
@@ -440,4 +467,5 @@ module.exports = {
   getPlayerContext,
   decipherSabrUrl,
   clearDecipherCache,
+  getDecipherCacheStats,
 };

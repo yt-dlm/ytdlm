@@ -2,16 +2,21 @@
 
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const crypto = require('crypto');
 const { getPlayerContext } = require('./decipher');
 const {
   fetchValidated,
-  readResponseText,
+  fetchTextLargeHeaders,
   readResponseJson,
   isAllowedYouTubeApiUrl,
 } = require('./http-safe');
-const { getDefaultProfileStore } = require('./profile-store');
+const {
+  getDefaultProfileStore,
+  TV_OAUTH,
+  OAUTH_DEVICE_CODE_URL,
+  OAUTH_TOKEN_URL,
+  getDefaultConfigDir,
+} = require('./profile-store');
 
 const MAX_API_BYTES = 10 * 1024 * 1024;
 const WIN_RESERVED_NAME_RE =
@@ -198,30 +203,86 @@ function classifyPlayability(playabilityStatus, videoId = '') {
   };
 }
 
-// Official YouTube on TV public OAuth 2.0 application credentials
-// Publicly embedded across standard YouTube TV clients & open-source players
-const TV_CLIENT_ID =
-  process.env.YTDLM_OAUTH_CLIENT_ID ||
-  [
-    '861556708454-d6dlm3lh05idd8npek18',
-    'k6be8ba3oc68.apps.googleusercontent.com',
-  ].join('');
-
-const TV_CLIENT_SECRET =
-  process.env.YTDLM_OAUTH_CLIENT_SECRET ||
-  'SboVhoG9s0rNafixCSGGKXAT';
-
-const TV_OAUTH = {
-  clientId: TV_CLIENT_ID,
-  clientSecret: TV_CLIENT_SECRET,
-  scope: [
-    'http://gdata.youtube.com',
-    'https://www.googleapis.com/auth/youtube-paid-content',
-  ].join(' '),
-};
-
-const CONFIG_DIR = process.env.YTDLM_CONFIG_DIR || path.join(os.homedir(), '.ytdlm');
+const CONFIG_DIR = getDefaultConfigDir();
 const AUTH_FILE = path.join(CONFIG_DIR, 'auth.json');
+
+let globalPoTokenProvider = null;
+
+function setPoTokenProvider(fn) {
+  if (fn === null || fn === undefined) {
+    globalPoTokenProvider = null;
+    return;
+  }
+  if (typeof fn !== 'function') {
+    throw new TypeError(
+      'poTokenProvider must be a function or null'
+    );
+  }
+  globalPoTokenProvider = fn;
+}
+
+async function resolvePoToken(
+  providerOpt,
+  { visitorData = null, videoId = '' } = {}
+) {
+  if (providerOpt === null || providerOpt === false) {
+    return null;
+  }
+  let fn = null;
+  if (typeof providerOpt === 'function') {
+    fn = providerOpt;
+  } else if (typeof globalPoTokenProvider === 'function') {
+    fn = globalPoTokenProvider;
+  }
+  if (!fn) return null;
+  try {
+    const raw = await fn({
+      visitorData: visitorData || null,
+      videoId: String(videoId || ''),
+    });
+    if (typeof raw !== 'string') return null;
+    const tok = raw.trim();
+    if (!tok || tok.length >= 2048) return null;
+    return tok;
+  } catch (e) {
+    return null;
+  }
+}
+
+function resolveFallbackProfileIds(optVal) {
+  const raw =
+    optVal !== undefined
+      ? optVal
+      : process.env.YTDLM_GUEST_FALLBACK_PROFILE;
+  if (!raw) return [];
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const id = item.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function isNonAgeLoginRequired(playabilityStatus, videoId = '') {
+  const st = String(playabilityStatus?.status || '').toUpperCase();
+  if (st !== 'LOGIN_REQUIRED') return false;
+  if (Number(playabilityStatus?.desktopLegacyAgeGateReason) === 1) {
+    return false;
+  }
+  const cls = classifyPlayability(playabilityStatus, videoId);
+  return (
+    cls !== null && cls.code === PLAYABILITY_CODES.LOGIN_REQUIRED
+  );
+}
 
 function extractVideoId(input) {
   if (!input || typeof input !== 'string') return null;
@@ -360,37 +421,84 @@ function sanitizeFilename(title, author = '', itag = 251, extOverride = null) {
 
 const GUEST_POOL_MAX = 16;
 const GUEST_TOKEN_TTL_MS = 25 * 60 * 1000;
+const GUEST_ROTATE_COOLDOWN_MS = 2000;
 const guestVisitorPool = [];
 let guestPoolRoundRobin = 0;
+let lastGuestRotateAt = 0;
+let guestRotatePromise = null;
+
+function evictGuestVisitorData(badToken) {
+  if (!badToken || typeof badToken !== 'string') return false;
+  let removed = false;
+  for (let i = guestVisitorPool.length - 1; i >= 0; i--) {
+    if (guestVisitorPool[i].token === badToken) {
+      guestVisitorPool.splice(i, 1);
+      removed = true;
+    }
+  }
+  return removed;
+}
 
 async function fetchFreshGuestVisitorData() {
   try {
-    const resp = await fetchValidated(
+    const resp = await fetchTextLargeHeaders(
       'https://www.youtube.com/sw.js_data',
+      isAllowedYouTubeApiUrl,
       {
-        method: 'GET',
         headers: {
           'User-Agent': TV_USER_AGENT,
           'Cache-Control': 'no-cache',
         },
-        signal: AbortSignal.timeout(8000),
-      },
-      isAllowedYouTubeApiUrl
+        timeoutMs: 8000,
+        maxHeaderSize: 65536,
+        maxBytes: MAX_API_BYTES,
+      }
     );
     if (resp.ok) {
-      const text = await readResponseText(resp, MAX_API_BYTES);
+      const text = resp.text || '';
       const m = text.match(/(Cg[st][a-zA-Z0-9_-]+)/);
       if (m && m[1]) {
         const token = m[1];
-        guestVisitorPool.push({ token, ts: Date.now() });
-        while (guestVisitorPool.length > GUEST_POOL_MAX) {
-          guestVisitorPool.shift();
+        const existing = guestVisitorPool.find(
+          e => e.token === token
+        );
+        if (existing) {
+          existing.ts = Date.now();
+        } else {
+          guestVisitorPool.push({ token, ts: Date.now() });
+          while (guestVisitorPool.length > GUEST_POOL_MAX) {
+            guestVisitorPool.shift();
+          }
         }
         return token;
       }
     }
   } catch (e) {}
   return null;
+}
+
+async function rotateGuestVisitorData(badToken) {
+  if (badToken) {
+    evictGuestVisitorData(badToken);
+  }
+  if (guestRotatePromise) {
+    const token = await guestRotatePromise;
+    return { didRotate: true, token };
+  }
+  const now = Date.now();
+  if (now - lastGuestRotateAt < GUEST_ROTATE_COOLDOWN_MS) {
+    if (guestVisitorPool.length > 0) {
+      const token = await getGuestVisitorData(false);
+      return { didRotate: true, token };
+    }
+    return { didRotate: false, token: null };
+  }
+  lastGuestRotateAt = now;
+  guestRotatePromise = fetchFreshGuestVisitorData().finally(() => {
+    guestRotatePromise = null;
+  });
+  const token = await guestRotatePromise;
+  return { didRotate: true, token };
 }
 
 async function getGuestVisitorData(forceRefresh = false) {
@@ -451,7 +559,7 @@ function clearStoredAuth() {
 
 async function requestTvDeviceCode() {
   const res = await fetchValidated(
-    'https://www.youtube.com/o/oauth2/device/code',
+    OAUTH_DEVICE_CODE_URL,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -474,7 +582,7 @@ async function pollTvDeviceToken(deviceCode, intervalSec = 5, maxWaitSec = 300) 
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, intervalSec * 1000));
     const res = await fetchValidated(
-      'https://www.youtube.com/o/oauth2/token',
+      OAUTH_TOKEN_URL,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -518,7 +626,7 @@ async function getValidTvAccessToken(explicitToken = null) {
 
   try {
     const res = await fetchValidated(
-      'https://www.youtube.com/o/oauth2/token',
+      OAUTH_TOKEN_URL,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -795,9 +903,22 @@ async function getPlaylist(playlistIdOrUrl, limit = 100) {
 }
 
 // ─── TVHTML5 PLAYER CALL (GUEST OR AUTHENTICATED 774) ───────────────
-async function fetchTvPlayer(videoId, { guest = true, accessToken = null, sts = 20732, hl = 'vi', gl = 'VN' } = {}) {
+async function fetchTvPlayer(
+  videoId,
+  {
+    guest = true,
+    accessToken = null,
+    sts = 20732,
+    hl = 'vi',
+    gl = 'VN',
+    visitorData = null,
+    poTokenProvider = undefined,
+  } = {}
+) {
   const isGuest = Boolean(guest || !accessToken);
-  const guestVd = isGuest ? await getGuestVisitorData(false) : null;
+  const guestVd = isGuest
+    ? visitorData || (await getGuestVisitorData(false))
+    : null;
 
   const headers = {
     'Content-Type': 'application/json',
@@ -854,6 +975,14 @@ async function fetchTvPlayer(videoId, { guest = true, accessToken = null, sts = 
     },
   };
 
+  const poToken = await resolvePoToken(poTokenProvider, {
+    visitorData: guestVd,
+    videoId,
+  });
+  if (poToken) {
+    payload.serviceIntegrityDimensions = { poToken };
+  }
+
   const playerUrl = ['https://www.youtube.com/youtubei/v1/player', '?prettyPrint=false'].join('');
   const res = await fetchValidated(
     playerUrl,
@@ -867,7 +996,9 @@ async function fetchTvPlayer(videoId, { guest = true, accessToken = null, sts = 
   );
 
   if (!res.ok) {
-    throw new Error(`InnerTube TVHTML5 HTTP ${res.status}`);
+    const err = new Error(`InnerTube TVHTML5 HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return await readResponseJson(res, MAX_API_BYTES);
 }
@@ -930,7 +1061,9 @@ async function fetchIosPlayer(
   );
 
   if (!res.ok) {
-    throw new Error(`InnerTube IOS HTTP ${res.status}`);
+    const err = new Error(`InnerTube IOS HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return await readResponseJson(res, MAX_API_BYTES);
 }
@@ -941,6 +1074,8 @@ async function resolveAuthToken(options = {}) {
       accessToken: options.accessToken,
       profileId: options.profileId || 'explicit',
       fallbackReason: null,
+      authFallback: null,
+      authFallbackReason: null,
     };
   }
   if (options.profileId || options.userId || options.profileStore) {
@@ -949,11 +1084,16 @@ async function resolveAuthToken(options = {}) {
       profileId: options.profileId ?? null,
       userId: options.userId ?? null,
       fallbackToGuest: options.fallbackToGuest !== false,
+      fallbackToGuestOnProfileError: Boolean(
+        options.fallbackToGuestOnProfileError
+      ),
     });
     return {
       accessToken: res?.accessToken || null,
       profileId: res?.profileId || null,
       fallbackReason: res?.fallbackReason || null,
+      authFallback: res?.authFallback || null,
+      authFallbackReason: res?.authFallbackReason || null,
       ...(res?.revokedProfileId
         ? { revokedProfileId: res.revokedProfileId }
         : {}),
@@ -964,6 +1104,8 @@ async function resolveAuthToken(options = {}) {
     accessToken: token || null,
     profileId: token ? 'legacy' : null,
     fallbackReason: null,
+    authFallback: null,
+    authFallbackReason: null,
   };
 }
 
@@ -1217,7 +1359,11 @@ async function fetchNextEndpoint({
       isAllowedYouTubeApiUrl
     );
     if (!res.ok) {
-      throw new Error(`InnerTube TVHTML5 next HTTP ${res.status}`);
+      const err = new Error(
+        `InnerTube TVHTML5 next HTTP ${res.status}`
+      );
+      err.status = res.status;
+      throw err;
     }
     return await readResponseJson(res, MAX_API_BYTES);
   }
@@ -1284,14 +1430,35 @@ async function getRelatedVideos(videoIdOrQuery, options = {}) {
 
   let usedAuth = false;
   let usedProfileId = null;
+  let authFallback = null;
+  let authFallbackReason = null;
   let items = [];
+  const fallbackOnProfileErr = Boolean(
+    options.fallbackToGuestOnProfileError
+  );
 
   if (wantPersonalized) {
     let authInfo = null;
     try {
       authInfo = await resolveAuthToken(options);
     } catch (err) {
-      if (options.fallbackToGuest === false) throw err;
+      if (
+        !fallbackOnProfileErr &&
+        options.fallbackToGuest === false
+      ) {
+        throw err;
+      }
+      if (fallbackOnProfileErr) {
+        authFallback = 'guest';
+        authFallbackReason = err?.code || 'PROFILE_ERROR';
+      }
+    }
+    if (authInfo?.authFallback === 'guest') {
+      authFallback = 'guest';
+      authFallbackReason =
+        authInfo.authFallbackReason ||
+        authInfo.fallbackReason ||
+        'PROFILE_ERROR';
     }
     if (authInfo?.accessToken) {
       try {
@@ -1311,9 +1478,15 @@ async function getRelatedVideos(videoIdOrQuery, options = {}) {
         if (items.length > 0) {
           usedAuth = true;
           usedProfileId = authInfo.profileId || null;
+          authFallback = null;
+          authFallbackReason = null;
         }
       } catch (e) {
         items = [];
+        if (fallbackOnProfileErr && e?.status === 401) {
+          authFallback = 'guest';
+          authFallbackReason = 'LOGIN_REQUIRED';
+        }
       }
     }
   }
@@ -1353,6 +1526,8 @@ async function getRelatedVideos(videoIdOrQuery, options = {}) {
     seedVideoId: videoId,
     personalized: usedAuth,
     profileId: usedProfileId,
+    authFallback,
+    authFallbackReason: authFallback ? authFallbackReason : null,
     count: items.length,
     items,
   };
@@ -1381,6 +1556,8 @@ async function fetchOembedMeta(videoId) {
 const CONTEXT_CACHE_TTL_MS = 60 * 1000;
 const MAX_CONTEXT_CACHE = 64;
 const sabrContextCache = new Map();
+let contextCacheHits = 0;
+let contextCacheMisses = 0;
 const profileStoreIds = new WeakMap();
 let nextProfileStoreId = 1;
 
@@ -1497,18 +1674,140 @@ function buildPlayabilityError(ps, videoId, authInfo = null) {
 
 function clearContextCache() {
   sabrContextCache.clear();
+  contextCacheHits = 0;
+  contextCacheMisses = 0;
+  lastGuestRotateAt = 0;
+}
+
+function getContextCacheStats() {
+  const total = contextCacheHits + contextCacheMisses;
+  return {
+    size: sabrContextCache.size,
+    maxSize: MAX_CONTEXT_CACHE,
+    hits: contextCacheHits,
+    misses: contextCacheMisses,
+    hitRate: total > 0 ? contextCacheHits / total : 0,
+    guestPoolSize: guestVisitorPool.length,
+  };
 }
 
 function getCachedContext(key) {
   const entry = sabrContextCache.get(key);
-  if (!entry) return null;
+  if (!entry) {
+    contextCacheMisses++;
+    return null;
+  }
   if (Date.now() - entry.ts > CONTEXT_CACHE_TTL_MS) {
     sabrContextCache.delete(key);
+    contextCacheMisses++;
     return null;
   }
   sabrContextCache.delete(key);
   sabrContextCache.set(key, entry);
+  contextCacheHits++;
   return entry.value;
+}
+
+function lookupCachedContext(primaryKey, secondaryKey) {
+  if (!primaryKey && !secondaryKey) return null;
+  if (primaryKey && sabrContextCache.has(primaryKey)) {
+    return getCachedContext(primaryKey);
+  }
+  if (
+    secondaryKey &&
+    secondaryKey !== primaryKey &&
+    sabrContextCache.has(secondaryKey)
+  ) {
+    return getCachedContext(secondaryKey);
+  }
+  contextCacheMisses++;
+  return null;
+}
+
+async function fetchGuestTvPlayerWithRetry(
+  videoId,
+  { sts, poTokenProvider } = {}
+) {
+  const guestVd = await getGuestVisitorData(false);
+  let guestData = await fetchTvPlayer(videoId, {
+    guest: true,
+    sts,
+    visitorData: guestVd,
+    poTokenProvider,
+  });
+  if (
+    guestData?.playabilityStatus?.status !== 'OK' ||
+    !guestData.streamingData
+  ) {
+    const ps = guestData?.playabilityStatus;
+    if (isNonAgeLoginRequired(ps, videoId)) {
+      const rotated = await rotateGuestVisitorData(guestVd);
+      if (rotated.didRotate) {
+        guestData = await fetchTvPlayer(videoId, {
+          guest: true,
+          sts,
+          visitorData: rotated.token,
+          poTokenProvider,
+        });
+      }
+    } else {
+      const firstCls = classifyPlayability(ps, videoId);
+      if (!firstCls || !isHardPlayabilityCode(firstCls.code)) {
+        const freshVd = await getGuestVisitorData(true);
+        guestData = await fetchTvPlayer(videoId, {
+          guest: true,
+          sts,
+          visitorData: freshVd,
+          poTokenProvider,
+        });
+      }
+    }
+  }
+  return guestData;
+}
+
+async function tryGuestFallbackProfiles(
+  videoId,
+  fallbackProfileIds,
+  { sts, profileStore = null, poTokenProvider = undefined } = {}
+) {
+  if (!fallbackProfileIds || fallbackProfileIds.length === 0) {
+    return null;
+  }
+  const store = profileStore || getDefaultProfileStore();
+  for (const fbProfileId of fallbackProfileIds) {
+    let fbAuth = null;
+    try {
+      fbAuth = await store.resolveAccessToken({
+        profileId: fbProfileId,
+        fallbackToGuest: false,
+        fallbackToGuestOnProfileError: true,
+      });
+    } catch (e) {
+      continue;
+    }
+    if (!fbAuth?.accessToken) continue;
+    try {
+      const fbData = await fetchTvPlayer(videoId, {
+        guest: false,
+        accessToken: fbAuth.accessToken,
+        sts,
+        poTokenProvider,
+      });
+      if (
+        fbData?.playabilityStatus?.status === 'OK' &&
+        fbData.streamingData
+      ) {
+        return {
+          data: fbData,
+          profileId: fbAuth.profileId || fbProfileId,
+        };
+      }
+    } catch (e) {
+      continue;
+    }
+  }
+  return null;
 }
 
 function setCachedContext(key, value) {
@@ -1531,6 +1830,8 @@ function formatResolvedContext({
   isGuest,
   mode = null,
   profileId = null,
+  authFallback = null,
+  authFallbackReason = null,
 }) {
   const approxDur = Number(fmt.approxDurationMs || 0);
   const lengthSec = Number(vd.lengthSeconds || 0);
@@ -1569,6 +1870,10 @@ function formatResolvedContext({
     channels: Number(fmt.audioChannels || 2),
     isGuest,
     profileId: isGuest ? null : (profileId || null),
+    authFallback: authFallback || null,
+    authFallbackReason: authFallback
+      ? authFallbackReason || null
+      : null,
     mode: resolvedMode,
     format: fmt,
     sabrUrl,
@@ -1610,7 +1915,18 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
   const wTag = webmOnly ? 'w1' : 'w0';
 
   const fbTag = options.fallbackToGuest !== false ? '1' : '0';
+  const fallbackOnProfileErr = Boolean(
+    options.fallbackToGuestOnProfileError
+  );
+  const feTag = fallbackOnProfileErr ? 'fe1' : 'fe0';
+  const fallbackProfileIds = resolveFallbackProfileIds(
+    options.guestFallbackProfileId
+  );
   const storeTag = getStoreTag(options.profileStore);
+  const gfbTag =
+    fallbackProfileIds.length > 0
+      ? `gfb:${storeTag}:${fallbackProfileIds.join(',')}`
+      : 'gfb0';
   let profileKey = null;
   if (!options.accessToken) {
     if (explicitGuest) {
@@ -1627,7 +1943,7 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
   }
 
   const keySuffix = profileKey
-    ? `${itagTag}|${modeTag}|${wTag}|${profileKey}`
+    ? [itagTag, modeTag, wTag, profileKey, feTag, gfbTag].join('|')
     : null;
   const extractedId = extractVideoId(normalizedInput);
   const inputCacheKey = keySuffix
@@ -1637,9 +1953,7 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
     keySuffix && extractedId ? `${extractedId}|${keySuffix}` : null;
 
   if (!options.forceRefresh && keySuffix) {
-    const cached =
-      (idCacheKey && getCachedContext(idCacheKey)) ||
-      (inputCacheKey && getCachedContext(inputCacheKey));
+    const cached = lookupCachedContext(idCacheKey, inputCacheKey);
     if (cached) {
       return { ...cached };
     }
@@ -1660,8 +1974,16 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
   const playerCtx = await getPlayerContext(false);
   const sts = playerCtx?.sts || 20732;
 
+  let authFallback = null;
+  let authFallbackReason = null;
   let authInfo = explicitGuest
-    ? { accessToken: null, profileId: null, fallbackReason: null }
+    ? {
+        accessToken: null,
+        profileId: null,
+        fallbackReason: null,
+        authFallback: null,
+        authFallbackReason: null,
+      }
     : null;
   if (
     !explicitGuest &&
@@ -1669,6 +1991,13 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
       (hasProfileOpts && options.fallbackToGuest === false))
   ) {
     authInfo = await resolveAuthToken(options);
+    if (authInfo?.authFallback === 'guest') {
+      authFallback = 'guest';
+      authFallbackReason =
+        authInfo.authFallbackReason ||
+        authInfo.fallbackReason ||
+        'PROFILE_ERROR';
+    }
   }
   const tvToken = authInfo?.accessToken || null;
 
@@ -1696,6 +2025,7 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
         guest: false,
         accessToken: tvToken,
         sts,
+        poTokenProvider: options.poTokenProvider,
       });
       if (
         authData?.playabilityStatus?.status === 'OK' &&
@@ -1754,10 +2084,20 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
             ustreamerConfig,
           };
         }
+      } else if (
+        fallbackOnProfileErr &&
+        isNonAgeLoginRequired(authData?.playabilityStatus, videoId)
+      ) {
+        authFallback = 'guest';
+        authFallbackReason = 'LOGIN_REQUIRED';
       }
     } catch (e) {
       if (wantStrictHq) {
         throw e;
+      }
+      if (fallbackOnProfileErr && e?.status === 401) {
+        authFallback = 'guest';
+        authFallbackReason = 'LOGIN_REQUIRED';
       }
     }
 
@@ -1775,20 +2115,10 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
   }
 
   // 2. Resolve via Anonymous Guest TVHTML5 (251/250/249 -> 140/139)
-  let guestData = await fetchTvPlayer(videoId, { guest: true, sts });
-  if (
-    guestData?.playabilityStatus?.status !== 'OK' ||
-    !guestData.streamingData
-  ) {
-    const firstCls = classifyPlayability(
-      guestData?.playabilityStatus,
-      videoId
-    );
-    if (!firstCls || !isHardPlayabilityCode(firstCls.code)) {
-      await getGuestVisitorData(true);
-      guestData = await fetchTvPlayer(videoId, { guest: true, sts });
-    }
-  }
+  const guestData = await fetchGuestTvPlayerWithRetry(videoId, {
+    sts,
+    poTokenProvider: options.poTokenProvider,
+  });
 
   const guestPlayable =
     guestData?.playabilityStatus?.status === 'OK' &&
@@ -1824,8 +2154,59 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
         isGuest: true,
         mode: guestMode,
         profileId: null,
+        authFallback,
+        authFallbackReason,
       })
     );
+  }
+
+  // 2.5 Guest bot-check LOGIN_REQUIRED rescue via fallback profile(s)
+  if (
+    !guestPlayable &&
+    fallbackProfileIds.length > 0 &&
+    isNonAgeLoginRequired(guestData?.playabilityStatus, videoId)
+  ) {
+    const rescued = await tryGuestFallbackProfiles(
+      videoId,
+      fallbackProfileIds,
+      {
+        sts,
+        profileStore: options.profileStore || null,
+        poTokenProvider: options.poTokenProvider,
+      }
+    );
+    if (rescued) {
+      const fbAudio = pickBestAudioFormat(
+        rescued.data.streamingData.adaptiveFormats,
+        {
+          requestedItag: isGuestTierItag ? requestedItag : null,
+          webmOnly,
+        }
+      );
+      const fbSabrUrl =
+        rescued.data.streamingData.serverAbrStreamingUrl;
+      const fbUcfg = extractUstreamerConfig(rescued.data);
+      if (fbAudio && fbSabrUrl && fbUcfg) {
+        const vd = rescued.data.videoDetails || {};
+        const oembed =
+          !vd.title || !vd.author ? await oembedPromise : null;
+        return storeAndReturn(
+          formatResolvedContext({
+            videoId,
+            vd,
+            oembed,
+            fmt: fbAudio,
+            sabrUrl: fbSabrUrl,
+            ustreamerConfig: fbUcfg,
+            isGuest: false,
+            mode: `TV_AUTH_SABR_${fbAudio.itag}`,
+            profileId: rescued.profileId,
+            authFallback: 'profile',
+            authFallbackReason: 'GUEST_LOGIN_REQUIRED',
+          })
+        );
+      }
+    }
   }
 
   // 3. Guest failed (e.g. age-restricted / members-only / bot-check):
@@ -1840,6 +2221,7 @@ async function resolveSabrContext(videoIdOrQuery, options = {}) {
           guest: false,
           accessToken: authInfo.accessToken,
           sts,
+          poTokenProvider: options.poTokenProvider,
         });
         if (
           authData?.playabilityStatus?.status === 'OK' &&
@@ -1923,14 +2305,36 @@ async function resolveMediaFormats(videoIdOrQuery, options = {}) {
   const oembedPromise = fetchOembedMeta(videoId);
   const playerCtx = await getPlayerContext(false);
   const sts = playerCtx?.sts || 20732;
+  const fallbackOnProfileErr = Boolean(
+    options.fallbackToGuestOnProfileError
+  );
+  const fallbackProfileIds = resolveFallbackProfileIds(
+    options.guestFallbackProfileId
+  );
   const authInfo = !forceGuest
     ? await resolveAuthToken(options)
-    : { accessToken: null, profileId: null, fallbackReason: null };
+    : {
+        accessToken: null,
+        profileId: null,
+        fallbackReason: null,
+        authFallback: null,
+        authFallbackReason: null,
+      };
   const tvToken = authInfo.accessToken;
 
   let playerData = null;
   let isGuest = true;
   let profileId = null;
+  let authFallback = null;
+  let authFallbackReason = null;
+
+  if (authInfo?.authFallback === 'guest') {
+    authFallback = 'guest';
+    authFallbackReason =
+      authInfo.authFallbackReason ||
+      authInfo.fallbackReason ||
+      'PROFILE_ERROR';
+  }
 
   if (tvToken && !forceGuest) {
     try {
@@ -1938,6 +2342,7 @@ async function resolveMediaFormats(videoIdOrQuery, options = {}) {
         guest: false,
         accessToken: tvToken,
         sts,
+        poTokenProvider: options.poTokenProvider,
       });
       if (
         authData?.playabilityStatus?.status === 'OK' &&
@@ -1946,38 +2351,65 @@ async function resolveMediaFormats(videoIdOrQuery, options = {}) {
         playerData = authData;
         isGuest = false;
         profileId = authInfo.profileId || null;
+        authFallback = null;
+        authFallbackReason = null;
+      } else if (
+        fallbackOnProfileErr &&
+        isNonAgeLoginRequired(authData?.playabilityStatus, videoId)
+      ) {
+        authFallback = 'guest';
+        authFallbackReason = 'LOGIN_REQUIRED';
       }
-    } catch (e) {}
+    } catch (e) {
+      if (fallbackOnProfileErr && e?.status === 401) {
+        authFallback = 'guest';
+        authFallbackReason = 'LOGIN_REQUIRED';
+      }
+    }
   }
 
   if (!playerData) {
-    let guestData = await fetchTvPlayer(videoId, { guest: true, sts });
+    const guestData = await fetchGuestTvPlayerWithRetry(videoId, {
+      sts,
+      poTokenProvider: options.poTokenProvider,
+    });
     if (
       guestData?.playabilityStatus?.status !== 'OK' ||
       !guestData.streamingData
     ) {
-      const firstCls = classifyPlayability(
-        guestData?.playabilityStatus,
-        videoId
-      );
-      if (!firstCls || !isHardPlayabilityCode(firstCls.code)) {
-        await getGuestVisitorData(true);
-        guestData = await fetchTvPlayer(videoId, { guest: true, sts });
+      if (
+        fallbackProfileIds.length > 0 &&
+        isNonAgeLoginRequired(guestData?.playabilityStatus, videoId)
+      ) {
+        const rescued = await tryGuestFallbackProfiles(
+          videoId,
+          fallbackProfileIds,
+          {
+            sts,
+            profileStore: options.profileStore || null,
+            poTokenProvider: options.poTokenProvider,
+          }
+        );
+        if (rescued) {
+          playerData = rescued.data;
+          isGuest = false;
+          profileId = rescued.profileId;
+          authFallback = 'profile';
+          authFallbackReason = 'GUEST_LOGIN_REQUIRED';
+        }
       }
+      if (!playerData) {
+        throw buildPlayabilityError(
+          guestData?.playabilityStatus,
+          videoId,
+          authInfo
+        );
+      }
+    } else {
+      playerData = guestData;
+      isGuest = true;
+      profileId = null;
     }
-    if (
-      guestData?.playabilityStatus?.status !== 'OK' ||
-      !guestData.streamingData
-    ) {
-      throw buildPlayabilityError(
-        guestData?.playabilityStatus,
-        videoId,
-        authInfo
-      );
-    }
-    playerData = guestData;
-    isGuest = true;
-    profileId = null;
   }
 
   const allFormats = playerData.streamingData.adaptiveFormats || [];
@@ -2045,6 +2477,8 @@ async function resolveMediaFormats(videoIdOrQuery, options = {}) {
       thumbs?.slice(-1)?.[0]?.url || oembed?.thumbnail_url || null,
     isGuest,
     profileId,
+    authFallback,
+    authFallbackReason: authFallback ? authFallbackReason : null,
     hasPremiumAudio,
     hasPremiumVideo,
     videoFormats,
@@ -2066,6 +2500,10 @@ module.exports = {
   parseChapters,
   sanitizeFilename,
   getGuestVisitorData,
+  evictGuestVisitorData,
+  setPoTokenProvider,
+  resolveFallbackProfileIds,
+  isNonAgeLoginRequired,
   loadStoredAuth,
   saveStoredAuth,
   clearStoredAuth,
@@ -2081,4 +2519,5 @@ module.exports = {
   resolveSabrContext,
   resolveMediaFormats,
   clearContextCache,
+  getContextCacheStats,
 };

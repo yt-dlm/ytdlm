@@ -109,12 +109,14 @@ Want copy-paste recipes or deeper details? Jump straight to the guides in `./doc
    - [2.4. Automatic Unplayable & Age-Restricted Track Skipping](#24-automatic-unplayable--age-restricted-track-skipping)
    - [2.5. Live Stream Listening (`watchLive` / `watchlive`)](#25-live-stream-listening-watchlive--watchlive)
    - [2.6. Smooth Streaming (`SmoothStreamPacer`)](#26-smooth-streaming-smoothstreampacer)
-   - [2.7. RAM Optimization & Zero-Overhead Lazy Architecture](#27-ram-optimization--zero-overhead-lazy-architecture)
-   - [2.8. Lossless Video + Audio Muxing & Playback Speed Control](#28-lossless-video--audio-muxing--playback-speed-control)
-   - [2.9. Security & Supply Chain Controls](#29-security--supply-chain-controls)
+   - [2.7. Raw Opus Frame Streaming & Cache (`OpusFrameStream` & `OpusFrameCache`)](#27-raw-opus-frame-streaming--cache-opusframestream--opusframecache)
+   - [2.8. Node 22/24 Stability & Network Resilience](#28-node-2224-stability--network-resilience)
+   - [2.9. RAM Optimization & Zero-Overhead Lazy Architecture](#29-ram-optimization--zero-overhead-lazy-architecture)
+   - [2.10. Lossless Video + Audio Muxing & Playback Speed Control](#210-lossless-video--audio-muxing--playback-speed-control)
+   - [2.11. Security & Supply Chain Controls](#211-security--supply-chain-controls)
 3. [Project Structure](#3-project-structure)
 4. [CLI Reference (`bin/ytdlm.js`)](#4-cli-reference-binytdlmjs)
-5. [Node.js API Reference (`src/index.js`)](#5-nodejs-api-reference-srcindexjs)
+5. [Node.js API Reference (`src/index.js` & `src/index.mjs`)](#5-nodejs-api-reference-srcindexjs--srcindexmjs)
 6. [HTTP Streaming & Metadata Gateway (`ytdlm serve`)](#6-http-streaming--metadata-gateway-ytdlm-serve)
 7. [Multi-Language SDKs & Integration Examples](#7-multi-language-sdks--integration-examples)
 8. [Testing & Verification](#8-testing--verification)
@@ -131,7 +133,9 @@ Want copy-paste recipes or deeper details? Jump straight to the guides in `./doc
 | **Audio Startup Latency (TTFB)** | Waits for subprocess spawn or buffering (1.5s – 5s+) | **~270–350ms** for SABR VOD audio; **~200ms** for `watchLive` livestreams |
 | **Audio Quality Cascade** | Manual format strings or raw cookie dumps | Automatic cascade: **`774` Opus ~256k -> `141` AAC ~256k -> `251` Opus ~160k -> `250`/`249` -> `140`/`139`** |
 | **Livestream Audio (`watchLive`)** | Requires FFmpeg HLS/DASH re-muxing | **Pure-JS fMP4 live splicing** (`ftyp+moov` + monotonic `mfhd` + rebased `tfdt`) in `O(1)` RAM |
-| **Packet Delivery Smoothing** | Bursty chunk delivery causes jitter in real-time sinks | Opt-in **`SmoothStreamPacer`** (`smooth: true`, `--smooth`, `?smooth=1`) with monotonic `hrtime` token bucket |
+| **Packet Delivery Smoothing** | Bursty chunk delivery causes jitter in real-time sinks | Opt-in **`SmoothStreamPacer`** (`smooth: true`, `--smooth`, `?smooth=1`, `headroom` up to `4.0`, `maxSpeed`) with monotonic `hrtime` token bucket |
+| **Raw 20ms Opus Frames** | Requires spawning FFmpeg to demux Opus packets | Pure-JS **`OpusFrameStream` + `OpusFrameCache`** (180s buffer, `0ms` `seekInCache()`, seamless re-stitching, HTTP `/stream?format=opus-frames`) |
+| **Node 22/24 & Network Resilience** | Fails on >16 KB YouTube headers or brief WAN drops | Built-in **64 KB header support** (`fetchTextLargeHeaders`), exponential transient backoff (`0.5s..8s`), Guest fallback (`?guestFallback=1`), `poTokenProvider` & `guestFallbackProfileId` |
 | **Auto-Queue & Unplayable Skip** | Build custom glue code; crashes on age/private tracks | Built-in **`AudioQueue` / `QueueManager`** (unlimited, FIFO `maxSize`, or off), toggleable personalization, and automatic **`PlayabilityError`** skipping (`trackSkipped`) |
 | **Multi-Profile Accounts** | Plaintext cookies on disk; single-account only | Encrypted **`ProfileStore`** (`node:sqlite` + file fallback + custom `StorageAdapter`), AES-256-GCM, N:1 user mapping, single-profile locks, IDOR-safe `deleteOwnProfile` |
 | **Full Video + Audio Downloads** | Spawns FFmpeg to merge video & audio | **Pure-JS lossless muxing (`src/muxer.js`)** up to 4K60/8K into seekable `.webm`, `.mp4`, or RFC 7845 `.opus` |
@@ -166,13 +170,14 @@ flowchart LR
         G["AudioQueue / QueueManager + Auto-Skip (trackSkipped)"]
         H["Opt-In SmoothStreamPacer (hrtime Token Bucket)"]
         I["Pure-JS Muxer (src/muxer.js): .webm, .mp4, Ogg .opus + Sidecars"]
+        J["OpusFrameStream + OpusFrameCache (20ms Frames, 180s Cache, 0ms Seek)"]
     end
 
     A --> B --> C --> D
     D --> E & F
     C --> G --> E
     E & F --> H
-    E --> I
+    E --> I & J
 ```
 
 ### 2.1. Best-Effort Audio Quality Cascade & Guest Isolation
@@ -242,28 +247,81 @@ Inside `streamContinuous()` and `streamQueue()`, any `PlayabilityError` (or erro
 
 [`src/smooth-stream.js`](./src/smooth-stream.js) smooths bursty network responses into evenly timed audio packets:
 
-- Opt in via `smooth: true` (or an options object) in `streamAudio`, `streamContinuous`, `streamQueue`, or `watchLive`, via `--smooth` in CLI, or `?smooth=1` in HTTP.
-- Built on a monotonic `process.hrtime.bigint()` drift-compensated token bucket, `24 KB` fast-start prebuffer, `O(1)` zero-copy queue, strict `maxBufferBytes` backpressure, and automatic bitrate retuning on `'info'` / `'trackStart'` via `pipeSmooth()`.
+- Opt in via `smooth: true` (or `{ headroom, maxSpeed, intervalMs, prebufferBytes, maxBufferBytes }`) in `streamAudio`, `streamContinuous`, `streamQueue`, or `watchLive`, via `--smooth` (`--smooth-headroom`, `--smooth-max-speed`) in CLI, or `?smooth=1&smoothHeadroom=1.5&smoothMaxSpeed=2.0` in HTTP.
+- Built on a monotonic `process.hrtime.bigint()` drift-compensated token bucket, `24 KB` fast-start prebuffer, `O(1)` zero-copy queue, strict `maxBufferBytes` backpressure, `headroom` (`1.0..4.0`), `maxSpeed` (`0.10..4.00`), dynamic `setSpeed()` / `setHeadroom()`, and automatic bitrate retuning on `'info'` / `'trackStart'` via `pipeSmooth()`.
 
-Full tuning guide & examples: **[`docs/QUEUE_WATCHLIVE_SMOOTH.md`](./docs/QUEUE_WATCHLIVE_SMOOTH.md)**.
+### 2.7. Raw Opus Frame Streaming & Cache (`OpusFrameStream` & `OpusFrameCache`)
 
-### 2.7. RAM Optimization & Zero-Overhead Lazy Architecture
+[`src/opus-frame-stream.js`](./src/opus-frame-stream.js) extracts raw 20ms Opus packets directly from SABR WebM Clusters in pure JavaScript (zero FFmpeg) and decouples the network producer from your audio sink:
 
-- **Constant `O(1)` memory per stream**: `WebmClusterAssembler` runs with `retainClusters: false` and `512 KB` backpressure (`~512 KB/stream`, so 100 concurrent streams use ~50 MB total). `watchLive` uses `~256 KB` + a ~632-byte init header.
-- **Zero-cost idle subsystems**: `ProfileStore` and `QueueManager` are strictly lazy—importing `@ytdlm/ytdlm` or running `streamAudio()` never opens SQLite, never reads `.master.key`, and never creates background timers.
-- **Bounded caches**: 64-entry 60-second context LRU (isolated per store/profile/user/`webmOnly`, never caching explicit raw `accessToken`) and 512-entry `n`-token decipher LRU.
+- **180-second bounded duration cache (`OpusFrameCache`)**: Holds up to `maxBufferSec` (default `180`, clamped `5..600`) of lookahead Opus frames plus optional `keepHistorySec` (`0..180`) for rewind, pausing SABR at 100% and resuming at 80%.
+- **Seamless network re-stitching**: Transient drops retry with exponential backoff while your player keeps draining cached Opus frames, then resume from `lastCachedTimestampMs + 20` with timestamp deduplication and emit `'restitch'`.
+- **`0ms` in-cache seeking**: `stream.seekInCache(targetMs)` jumps immediately via binary search with zero stale Node stream buffer (`highWaterMark: 0` in objectMode).
+- **Pull mode vs paced mode**: Node.js `createOpusFrameStream(target, opts)` supports pull mode (`paced: false`, default — consumer pulls frames on demand) and monotonic `hrtime` paced mode (`paced: true`, with `setSpeed()` / `setPaced()`).
+- **HTTP binary wire format**: `GET /stream?v=<id>&format=opus-frames` serves `Content-Type: application/vnd.ytdlm.opus-frames` using length-prefixed `[uint16 BE][Opus]` frames (`0x0000` keepalive, `0xFFFF` JSON control/EOF, always `paced: false` over HTTP/TCP).
 
-### 2.8. Lossless Video + Audio Muxing & Playback Speed Control
+```javascript
+const { createOpusFrameStream } = require('@ytdlm/ytdlm');
+
+const opus = createOpusFrameStream('aqz-KE-bpKQ', {
+  maxBufferSec: 180,
+  keepHistorySec: 30,
+  paced: false, // set true for monotonic 20ms timer pacing
+});
+
+opus.on('restitch', evt => console.log('Re-stitched at', evt.resumeMs, 'ms'));
+
+opus.once('readable', () => {
+  const pkt = opus.read(); // { frame: Buffer, timestampMs, durationMs, byteLength, isSilence }
+  console.log(`Opus packet: ${pkt.byteLength}B @ ${pkt.timestampMs}ms`);
+  console.log('0ms seek back to start:', opus.seekInCache(0));
+  opus.destroy();
+});
+```
+
+Full comparison vs `SmoothStreamPacer` and binary wire specification: **[`docs/QUEUE_WATCHLIVE_SMOOTH.md`](./docs/QUEUE_WATCHLIVE_SMOOTH.md)**.
+
+### 2.8. Node 22/24 Stability & Network Resilience
+
+- **64 KB HTTP header support (`fetchTextLargeHeaders`)**: Node 22/24 defaults to a 16 KB header cap that YouTube's `/iframe_api` and `/sw.js_data` endpoints can exceed. `ytdlm` uses `fetchTextLargeHeaders` (`maxHeaderSize: 65536`, clamped `16 KB..256 KB`) with `gzip`/`deflate`/`br` decompression and decompressed byte caps.
+- **Configurable transient retry backoff**: `streamAudio` (`maxTransientRetries: 12`, `maxRetryBackoffMs: 8000`, `maxRefreshCount: 8`), `downloadAudio` (`maxTransientRetries: 8`), `watchLive` (`maxTransientRetries: 10`, `maxRefreshCount: 8`), and `createOpusFrameStream` classify transient HTTP (`408`, `429`, `5xx`) and network errors (`isTransientHttpStatus`, `isTransientNetworkError`), back off exponentially (`0.5s -> 1s -> 2s -> 4s -> 8s` + jitter) to survive 45–60s network blips, refresh expired URLs every 3 errors, emit `'retry'`, and cancel timers cleanly on `destroy()`.
+- **Automatic Guest fallback on profile errors**: Enable `fallbackToGuestOnProfileError: true` (CLI `--guest-fallback`, HTTP `?guestFallback=1`) so missing, revoked, or stale profiles fall back cleanly to anonymous Guest (`251`) and report `authFallback: 'guest'` / `authFallbackReason` (HTTP headers `X-Auth-Fallback` / `X-Auth-Fallback-Reason`).
+- **Guest anti-bot mitigation**: Automatically evicts and rotates flagged Guest `visitorData` tokens on non-age `LOGIN_REQUIRED`, supports optional Proof-of-Origin tokens via `setPoTokenProvider(fn)` or per-call `poTokenProvider`, and accepts optional rescue profile IDs via `guestFallbackProfileId` or `YTDLM_GUEST_FALLBACK_PROFILE` (`authFallback: 'profile'`, `authFallbackReason: 'GUEST_LOGIN_REQUIRED'`).
+
+```javascript
+const { streamAudio, setPoTokenProvider } = require('@ytdlm/ytdlm');
+
+// Optional global Proof-of-Origin token hook
+// setPoTokenProvider(async ({ visitorData, videoId }) => myPoTokenGenerator(visitorData, videoId));
+
+const s = streamAudio('aqz-KE-bpKQ', {
+  userId: 'user_alice',
+  fallbackToGuestOnProfileError: true,
+  guestFallbackProfileId: 'prof_rescue',
+  maxTransientRetries: 12,
+  maxRetryBackoffMs: 8000,
+  maxRefreshCount: 8,
+});
+s.on('retry', evt => console.warn(`Retry #${evt.attempt} in ${evt.delayMs}ms`));
+```
+
+### 2.9. RAM Optimization & Zero-Overhead Lazy Architecture
+
+- **Constant `O(1)` memory per stream**: `WebmClusterAssembler` runs with `retainClusters: false` and `512 KB` backpressure (`~512 KB/stream`, so 100 concurrent streams use ~50 MB total). `watchLive` uses `~256 KB` + a ~632-byte init header. `OpusFrameStream` bounds frame memory strictly by `maxBufferSec + keepHistorySec`.
+- **Zero-cost idle subsystems**: `ProfileStore`, `QueueManager`, `SmoothStreamPacer`, `watchLive`, and `OpusFrameStream` are strictly lazy—importing `@ytdlm/ytdlm` or running `streamAudio()` never opens SQLite, never reads `.master.key`, and never creates background timers.
+- **Bounded caches with telemetry**: 64-entry 60-second context LRU (isolated per store/profile/user/`webmOnly`/fallback options, never caching explicit raw `accessToken`) and 512-entry `n`-token decipher LRU, inspectable via `getContextCacheStats()` and `getDecipherCacheStats()`.
+
+### 2.10. Lossless Video + Audio Muxing & Playback Speed Control
 
 - **Pure-JS lossless muxer (`src/muxer.js`)**: Muxes adaptive video + audio without FFmpeg into seekable `.webm` (VP9/AV1 + Opus `774`/`251`), `.mp4` (H.264/AV1 + AAC `141`/`140`), single-track `.webm`, and RFC 7845 Ogg Opus (`.opus`) with embedded Vorbis tags (`TITLE`, `ARTIST`, `ENCODER`).
 - **Seekable WebM patching (`src/webm.js`)**: Patches `Duration`, injects a `56-byte SeekHead`, and computes multi-pass `Cues` for downloaded audio; rewrites indeterminate streaming Segment headers for live playback.
 - **Speed control (`0.10x – 4.00x`, step `0.01`)**: Accepts dot (`1.25`) or comma (`"0,85"`) strings via `normalizePlaybackSpeed()`, supports pitch-preserving `atempoFilter` chains and zero-chopping analog tape resampling (`preservePitch: false` / `--tape` / `?tape=1`).
 
-### 2.9. Security & Supply Chain Controls
+### 2.11. Security & Supply Chain Controls
 
-- Zero `child_process` imports and zero external npm dependencies across `src/` and `bin/`.
+- Zero `child_process`, zero `async_hooks`, and zero external npm dependencies across `src/` and `bin/`.
 - Pure-realm V8 VM sandbox (`codeGeneration: { strings: false }`, `microtaskMode: 'afterEvaluate'`) for in-memory `base.js` challenge deciphering.
-- Strict HTTPS redirect-aware SSRF allowlists (`src/http-safe.js`, `src/protobuf.js`) blocking private, loopback, and link-local hosts.
+- Strict HTTPS redirect-aware SSRF allowlists (`src/http-safe.js`, `src/protobuf.js`) blocking private, loopback, and link-local hosts, plus `fetchTextLargeHeaders` decompressed zip-bomb protection.
 - Output filename template sanitization (strips path separators, control chars, and `..`), CLI `--` flag-injection guards across all SDKs, timing-safe HTTP API key verification, and fail-closed HTTP mutation guards.
 - See [`SECURITY.md`](./SECURITY.md) and [`docs/PROFILES_AND_SECURITY.md`](./docs/PROFILES_AND_SECURITY.md).
 
@@ -288,14 +346,15 @@ ytdlm/
 ├── src/
 │   ├── index.js                  # CommonJS entrypoint (lazy-loaded new subsystems)
 │   ├── index.mjs                 # ES Module entrypoint
-│   ├── http-safe.js              # Redirect-aware SSRF fetch guard & bounded response readers
+│   ├── http-safe.js              # Redirect-aware SSRF fetch guard, 64 KB large-header reader & transient error classifiers
 │   ├── profile-store.js          # Encrypted multi-profile DB (node:sqlite, file fallback, StorageAdapter, locks)
-│   ├── innertube.js              # TVHTML5/IOS clients, Guest pool, quality cascade, PlayabilityError, related videos
+│   ├── innertube.js              # TVHTML5/IOS clients, Guest pool, quality cascade, poTokenProvider, PlayabilityError, related videos
 │   ├── decipher.js               # In-memory isolated V8 VM n-challenge decipher & 512-entry LRU
 │   ├── protobuf.js               # Pure-JS Protobuf wire codec, Track ABR encoder & SABR UMP demuxer
-│   ├── sabr-stream.js            # O(1) Readable audio stream (WebM + fMP4), auto-heal, streamQueue & audio downloader
+│   ├── sabr-stream.js            # O(1) Readable audio stream (WebM + fMP4), exponential backoff auto-heal, streamQueue & audio downloader
+│   ├── opus-frame-stream.js      # Pure-JS 20ms Opus frame extractor, 180s OpusFrameCache, 0ms seek & [uint16 BE][Opus] wire codec
 │   ├── watchlive.js              # Pure-JS fMP4 livestream splicer & resilient live audio streamer
-│   ├── smooth-stream.js          # Monotonic hrtime token-bucket SmoothStreamPacer & pipeSmooth
+│   ├── smooth-stream.js          # Monotonic hrtime token-bucket SmoothStreamPacer (headroom/maxSpeed) & pipeSmooth
 │   ├── queue.js                  # AudioQueue (FIFO/unlimited/off, prefetch, snapshot) & QueueManager
 │   ├── webm.js                   # EBML/WebM live patcher, SeekHead/Cues builder & 0.10x..4.00x speed engine
 │   ├── muxer.js                  # Pure-JS lossless muxer (WebM, fMP4, Ogg Opus)
@@ -327,11 +386,11 @@ ytdlm/
 
 | Command | Description |
 | :--- | :--- |
-| `ytdlm stream <url_or_query>` | Stream live audio (WebM/Opus or fMP4/AAC) to `stdout` (or `-o <file>`). Supports `--smooth`, `--profile`, `--user`, `--webm-only`, `--start`, `--speed`, `--tape`, `--loop`. |
+| `ytdlm stream <url_or_query>` | Stream live audio (WebM/Opus, fMP4/AAC, or raw `[uint16 BE][Opus]` via `--opus-frames`) to `stdout` (or `-o <file>`). Supports `--smooth`, `--smooth-headroom`, `--smooth-max-speed`, `--guest-fallback`, `--max-retries`, `--profile`, `--user`, `--webm-only`, `--start`, `--speed`, `--tape`, `--loop`. |
 | `ytdlm <url_or_query> -o -` | `yt-dlp`-compatible drop-in syntax for piping live audio to `stdout`. |
-| `ytdlm watchlive <url_or_query>` | Stream active livestream audio via pure-JS fMP4 splicing to `stdout` (or `-o <file>`). Supports `--smooth`, `--profile`, `--user`, `-q`. |
+| `ytdlm watchlive <url_or_query>` | Stream active livestream audio via pure-JS fMP4 splicing to `stdout` (or `-o <file>`). Supports `--smooth`, `--guest-fallback`, `--max-retries`, `--profile`, `--user`, `-q`. |
 | `ytdlm queue <related\|stream> <url_or_query>` | Fetch related tracks (`related -n <limit> [-j]`) or stream a continuous auto-queue (`stream --auto-queue/--no-auto-queue --max-size <n> --personalized/--no-personalized --smooth`). |
-| `ytdlm profile <login\|list\|delete\|health\|rotate-key>` | Manage encrypted OAuth profiles (immutable — no edit; `delete --owner <userId> [profileId]` enforces self-service ownership; `rotate-key` reads `YTDLM_NEW_MASTER_KEY` from env). |
+| `ytdlm profile <login\|list\|delete\|health\|rotate-key>` | Manage encrypted OAuth profiles (immutable — no edit; `login` displays both `youtube.com/activate` and `google.com/device`; `delete --owner <userId> [profileId]` enforces self-service ownership; `rotate-key` reads `YTDLM_NEW_MASTER_KEY` from env). |
 | `ytdlm map <set\|get\|remove\|list\|lock\|unlock\|single-mode>` | Manage N:1 user-to-profile mappings, per-user locks, and global `single-mode on\|off`. |
 | `ytdlm video <url> [options]` *(alias: `dl-video`)* | Download highest available video + audio, losslessly muxed in pure JS to `.webm` or `.mp4`. |
 | `ytdlm download <url> [options]` *(or bare `ytdlm <url>`)* | Smart downloader: video + audio by default; audio-only when `-x` or an audio format (`-f 251`, `-f 774`, `-f bestaudio`) is passed. |
@@ -341,14 +400,17 @@ ytdlm/
 | `ytdlm subs <url> [options]` | Download captions (`--sub-langs`, `--sub-format srt\|vtt\|json3`, `--write-auto-subs`). |
 | `ytdlm info <url> [-j]` | Print audio metadata & SABR format info as `yt-dlp`-compatible JSON. |
 | `ytdlm search <query> [-n 5] [-j]` | Search YouTube in anonymous Guest mode. |
-| `ytdlm serve [-p 8787] [--host 127.0.0.1]` | Start the HTTP Streaming & Metadata Gateway. |
+| `ytdlm serve [-p 8787] [--host 127.0.0.1] [--allow-mutations] [--guest-fallback]` | Start the HTTP Streaming, Metadata & Observability Gateway. |
 | `ytdlm auth <login\|status\|logout>` | Manage legacy single-account TV OAuth token. |
 
 ### Key Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `--smooth` | Enable `SmoothStreamPacer` steady packet pacing on `stream`, `watchlive`, or `queue stream`. |
+| `--smooth`, `--smooth-headroom <1.0..4.0>`, `--smooth-max-speed <0.1..4.0>` | Enable `SmoothStreamPacer` steady packet pacing and tune headroom / speed floor on `stream`, `watchlive`, or `queue stream`. |
+| `--opus-frames`, `--max-buffer-sec <5..600>` | Stream raw length-prefixed `[uint16 BE][Opus]` frames via `OpusFrameStream` + `OpusFrameCache` (default 180s buffer). |
+| `--guest-fallback`, `--max-retries <n>` | Fall back automatically to anonymous Guest (`251`) on profile errors, and configure transient network retry count. |
+| `--allow-mutations` | Opt in to mutating HTTP gateway routes on `ytdlm serve` (still requires `YTDLM_API_KEY`). |
 | `--profile <id>`, `--user <id>` | Authenticate via a stored encrypted profile or mapped application user ID. |
 | `--webm-only` | Restrict audio streaming cascade strictly to WebM/Opus (`774`/`251`/`250`/`249`). |
 | `--auto-queue`, `--no-auto-queue`, `--max-size <n>` | Control auto-queue refill and FIFO queue capacity (`0` = unlimited). |
@@ -395,6 +457,27 @@ const {
   SmoothStreamPacer,
   createSmoothStream,
   pipeSmooth,
+  // Raw Opus Frame Streaming & Cache (Lazy)
+  OpusFrameCache,
+  OpusFrameStream,
+  createOpusFrameStream,
+  createOpusFramesWireTransform,
+  extractOpusFramesFromCluster,
+  encodeOpusWireFrame,
+  encodeOpusKeepalive,
+  encodeOpusControlFrame,
+  parseOpusWireFrames,
+  OPUS_FRAMES_CONTENT_TYPE,
+  OPUS_FRAME_KEEPALIVE,
+  OPUS_FRAME_CONTROL,
+  OPUS_SILENCE_FRAME,
+  // Network Resilience, Anti-Bot Hook & Telemetry
+  fetchTextLargeHeaders,
+  isTransientNetworkError,
+  isTransientHttpStatus,
+  setPoTokenProvider,
+  getContextCacheStats,
+  getDecipherCacheStats,
   // Playability Classification
   PlayabilityError,
   PLAYABILITY_CODES,
@@ -434,15 +517,17 @@ const {
 
 ### Quick API Overview
 
-- **`streamAudio(target, options)`**: Returns a backpressure-aware `Readable` (or `SmoothStreamPacer` when `smooth: true`). Options: `itag`, `guest`, `profileId`, `userId`, `profileStore`, `webmOnly`, `smooth`, `startTimeMs`, `speed`, `preservePitch`, `forceRefresh`, `loop`, `highWaterMark`, `onProgress`. Emits `'info'`, `'loop'`; exposes `await stream.getInfo()`.
+- **`streamAudio(target, options)`**: Returns a backpressure-aware `Readable` (or `SmoothStreamPacer` when `smooth: true`). Options: `itag`, `guest`, `profileId`, `userId`, `profileStore`, `webmOnly`, `smooth`, `startTimeMs`, `speed`, `preservePitch`, `forceRefresh`, `loop`, `highWaterMark`, `onProgress`, `maxTransientRetries` (`12`), `maxRetryBackoffMs` (`8000`), `maxRefreshCount` (`8`), `fallbackToGuestOnProfileError`, `guestFallbackProfileId`, `poTokenProvider`. Emits `'info'`, `'loop'`, `'retry'`; exposes `await stream.getInfo()`.
+- **`createOpusFrameStream(target, options)`** *(lazy)*: Decoupled pure-JS 20ms Opus frame stream backed by `OpusFrameCache` (`maxBufferSec` default `180`, `keepHistorySec` default `0`, `paced: false|true`, `rawBuffer`, `speed`, retry/fallback options). Emits `'info'` and `'restitch'`; exposes `await stream.getInfo()`, `stream.seekInCache(ms)`, `stream.setSpeed(speed)`, `stream.setPaced(bool)`, and `stream.getCacheStats()`. Pair with `createOpusFramesWireTransform()` / `parseOpusWireFrames()` for `[uint16 BE][Opus]` binary framing.
 - **`streamContinuous(tracksOrProvider, options)`** & **`streamQueue(queue, options)`**: Continuous multi-track audio streams with automatic `PlayabilityError` skipping (`'trackSkipped'`, `maxConsecutiveSkips: 15`), `'trackStart'`, `'trackEnd'`, `'trackError'`, opt-in `smooth`, and `prefetchNextTrack` warm-up on `streamQueue`.
-- **`watchLive(target, options)`** *(alias: `watchlive`)*: Streams spliced live `audio/mp4` with optional `smooth`, `profileId`, `userId`, `timeoutMs`, `allowVod`. Emits `'info'` and `'liveSegment'`; exposes `await stream.getInfo()`.
+- **`watchLive(target, options)`** *(alias: `watchlive`)*: Streams spliced live `audio/mp4` with optional `smooth`, `profileId`, `userId`, `fallbackToGuestOnProfileError`, `guestFallbackProfileId`, `poTokenProvider`, `maxTransientRetries` (`10`), `maxRefreshCount` (`8`), `timeoutMs`, `allowVod`. Emits `'info'`, `'liveSegment'`, `'retry'`; exposes `await stream.getInfo()`.
 - **`AudioQueue` & `QueueManager`**: Full queue controls, FIFO `maxSize` or unlimited mode, toggleable `setPersonalized(bool)`, `snapshot()`/`restore()`, and multi-session lazy idle reaping. See [`docs/QUEUE_WATCHLIVE_SMOOTH.md`](./docs/QUEUE_WATCHLIVE_SMOOTH.md).
-- **`ProfileStore`**: Encrypted multi-profile TV OAuth database, `startProfileLogin` / `completeProfileLogin`, `deleteProfile`, `deleteOwnProfile`, `mapUserToProfile`, `lockUserProfile`, `unlockUserProfile`, `setSingleProfileMode`, `rotateMasterKey`, `checkProfileHealth`, `resolveAccessToken`. See [`docs/PROFILES_AND_SECURITY.md`](./docs/PROFILES_AND_SECURITY.md).
-- **`SmoothStreamPacer` / `createSmoothStream(opts)` / `pipeSmooth(stream, opts)`**: Monotonic token-bucket stream pacer with `setBitrate()`, `setBytesPerSecond()`, and `getStats()`.
+- **`ProfileStore`**: Encrypted multi-profile TV OAuth database, `startProfileLogin` (returns `activateUrl` + `verificationUrl`) / `completeProfileLogin`, `deleteProfile`, `deleteOwnProfile`, `mapUserToProfile`, `lockUserProfile`, `unlockUserProfile`, `setSingleProfileMode`, `rotateMasterKey`, `checkProfileHealth`, `resolveAccessToken` (with `fallbackToGuestOnProfileError`), `getStats`. See [`docs/PROFILES_AND_SECURITY.md`](./docs/PROFILES_AND_SECURITY.md).
+- **`SmoothStreamPacer` / `createSmoothStream(opts)` / `pipeSmooth(stream, opts)`**: Monotonic token-bucket stream pacer with `headroom` (`1.0..4.0`), `maxSpeed` (`0.10..4.00`), `setBitrate()`, `setSpeed()`, `setHeadroom()`, `setBytesPerSecond()`, and `getStats()`.
+- **`fetchTextLargeHeaders`**, **`isTransientNetworkError`**, **`isTransientHttpStatus`**, **`setPoTokenProvider`**, **`getContextCacheStats`**, **`getDecipherCacheStats`**: Node 22/24 64 KB header reader, transient failure classifiers, Proof-of-Origin token hook, and cache telemetry.
 - **`downloadAudio(target, outputPath, opts)`** & **`downloadVideo(target, outputPath, opts)`**: Seekable `.opus`/`.m4a` audio downloads and pure-JS lossless `.webm`/`.mp4` video + audio downloads with sidecars (`writeSubs`, `writeAutoSubs`, `subLangs`, `subFormat`, `writeThumbnail`, `writeInfoJson`, `writeDescription`).
 - **`listFormats`**, **`getSubtitles`**, **`downloadSubtitles`**, **`getPlaylist`**, **`downloadPlaylist`**, **`getRelatedVideos`**, **`parseChapters`**, **`muxer`**: Metadata, recommendations, batch downloads, and low-level pure-JS container muxers.
-- **`new Ytdlm(defaultOptions)`**: Convenience wrapper with `stream`, `streamContinuous`, `streamQueue`, `watchLive` / `watchlive`, `getRelated`, `createQueue`, `createSmoothStream`, `getProfileStore` (lazy), `download`, `downloadVideo`, `listFormats`, `getSubtitles`, `downloadSubtitles`, `getPlaylist`, `downloadPlaylist`, `getInfo`, `search`, `serve`, `normalizeSpeed`, `buildAtempoFilter`, and `clearCache`.
+- **`new Ytdlm(defaultOptions)`**: Convenience wrapper with `stream`, `createOpusFrameStream` / `opusFrames`, `streamContinuous`, `streamQueue`, `watchLive` / `watchlive`, `getRelated`, `createQueue`, `createSmoothStream`, `getProfileStore` (lazy), `download`, `downloadVideo`, `listFormats`, `getSubtitles`, `downloadSubtitles`, `getPlaylist`, `downloadPlaylist`, `getInfo`, `search`, `serve`, `normalizeSpeed`, `buildAtempoFilter`, and `clearCache`.
 
 ---
 
@@ -458,15 +543,16 @@ ytdlm serve --port 8787 --host 127.0.0.1
 
 | Endpoint | Description |
 | :--- | :--- |
-| `GET /stream?v=<id_or_url>&itag=251&guest=1&start=0&loop=0&speed=1.0&tape=0&smooth=0&profile=&user=&webmOnly=0` | Streams live audio (`audio/webm; codecs="opus"` or `audio/mp4; codecs="mp4a.40.2"`) with `X-Video-Id`, `X-Audio-Itag`, `X-Audio-Mode`, `X-Audio-Container`, `X-Smooth-Streaming`, `X-Duration-Ms`, `X-Audio-Bitrate`, `X-Audio-Speed`, and `X-Audio-Atempo-Filter` headers. |
-| `GET /watchlive?v=<id_or_url>&smooth=0&profile=&user=` | Streams active live broadcast audio (`audio/mp4; codecs="mp4a.40.2"`, `X-Live-Stream: true`, `X-Smooth-Streaming`). |
-| `GET /related?v=<id_or_url>&limit=20&personalized=0&profile=&user=&includeLive=0` | Returns related video items as JSON (`limit` clamped `1..50`). |
-| `GET /info?v=<id_or_url>&itag=251&speed=1.0&profile=&user=&webmOnly=0` | Returns track metadata and `streamUrl`. |
+| `GET /stream?v=<id_or_url>&format=webm\|opus-frames&itag=251&guest=1&start=0&loop=0&speed=1.0&tape=0&smooth=0&smoothHeadroom=1.2&smoothMaxSpeed=&profile=&user=&guestFallback=0&webmOnly=0&maxBufferSec=180` | Streams live audio (`audio/webm; codecs="opus"` or `audio/mp4; codecs="mp4a.40.2"`, default `format=webm`) or raw `[uint16 BE][Opus]` binary frames (`format=opus-frames`, `application/vnd.ytdlm.opus-frames`, `paced: false`). Sets `X-Video-Id`, `X-Audio-Itag`, `X-Audio-Mode`, `X-Audio-Format`, `X-Audio-Container`, `X-Smooth-Streaming`, `X-Duration-Ms`, `X-Audio-Bitrate`, `X-Audio-Speed`, `X-Audio-Atempo-Filter`, and `X-Auth-Fallback` / `X-Auth-Fallback-Reason` when fallback triggers. |
+| `GET /watchlive?v=<id_or_url>&smooth=0&smoothHeadroom=&smoothMaxSpeed=&profile=&user=&guestFallback=0` | Streams active live broadcast audio (`audio/mp4; codecs="mp4a.40.2"`, `X-Live-Stream: true`, `X-Smooth-Streaming`, optional `X-Auth-Fallback`). |
+| `GET /related?v=<id_or_url>&limit=20&personalized=0&profile=&user=&guestFallback=0&includeLive=0` | Returns related video items as JSON (`limit` clamped `1..50`, includes `authFallback` when triggered). |
+| `GET /info?v=<id_or_url>&itag=251&speed=1.0&profile=&user=&guestFallback=0&webmOnly=0` | Returns track metadata, `streamUrl`, and optional `authFallback` / `X-Auth-Fallback` headers. |
 | `GET /search?q=<query>&limit=5` | Searches YouTube in anonymous Guest mode. |
-| `GET /formats?v=<id_or_url>&guest=0\|1&profile=&user=` | Returns adaptive video/audio formats, quality presets, audio tracks, captions, and chapters. |
+| `GET /formats?v=<id_or_url>&guest=0\|1&profile=&user=&guestFallback=0` | Returns adaptive video/audio formats, quality presets, audio tracks, captions, and chapters. |
 | `GET /playlist?list=<id_or_url>&limit=50` | Returns playlist title and items (`limit` clamped `1..100`). |
 | `GET /subtitles?v=<id_or_url>&lang=en&format=srt\|vtt\|json3&auto=0\|1` | Returns subtitle text or JSON3 captions. |
-| `GET /health` | Health check listing active routes. |
+| `GET /health` | Health check listing active routes plus `activeStreams`, `maxConcurrentStreams`, `uptimeSec`, `memoryRssBytes`, and `cacheStats`. |
+| `GET /metrics` | Lazy runtime metrics (`uptimeSec`, `activeStreams`, `maxConcurrentStreams`, `memoryRssBytes`, `heapUsedBytes`, `cacheStats`, `profiles` only if store was already accessed, `activeQueues`). |
 
 Unplayable tracks return structured JSON (`{ error, code, requiresLogin, skipRecommended: true }`) with HTTP `403` (login/age/private/members) or `422` (unavailable/geo/live-offline).
 
@@ -474,7 +560,7 @@ Unplayable tracks return structured JSON (`{ error, code, requiresLogin, skipRec
 > **Authentication, CORS & Opt-In Mutating Routes**:
 > - Set `YTDLM_API_KEY=<secret>` to require timing-safe `X-API-Key` or `Authorization: Bearer` auth on all routes.
 > - **CORS is disabled by default**; opt in via `YTDLM_CORS_ORIGIN=https://your-app.example`.
-> - **Profile, mapping, and queue management routes** (`/profiles`, `/mappings`, `/queues`, `POST`/`DELETE`) are disabled by default (`405`) and **fail closed** unless **both** `YTDLM_ALLOW_MUTATIONS=1` (`allowMutations: true`) and a non-empty `YTDLM_API_KEY` (`apiKey`) are configured. See [`docs/PROFILES_AND_SECURITY.md`](./docs/PROFILES_AND_SECURITY.md#7-http-gateway-mutation-security) for the full route list.
+> - **Profile, mapping, and queue management routes** (`/profiles`, `GET /profiles/:id/health`, `POST /profiles/login/start` returning `activateUrl` + `verificationUrl`, `GET /users/:userId/profile`, `DELETE /users/:userId/profile`, `/mappings`, `/queues`) are disabled by default (`405`) and **fail closed** unless **both** `YTDLM_ALLOW_MUTATIONS=1` (`allowMutations: true` / `--allow-mutations`) and a non-empty `YTDLM_API_KEY` (`apiKey`) are configured. See [`docs/PROFILES_AND_SECURITY.md`](./docs/PROFILES_AND_SECURITY.md#7-http-gateway-mutation-security) for the full route list.
 
 ---
 
@@ -507,22 +593,21 @@ See [`sdks/javascript/audio-player.js`](./sdks/javascript/audio-player.js) for a
 ```python
 from ytdlm import YtdlmClient
 
-ytdlm = YtdlmClient(server_url="http://127.0.0.1:8787")
+# Managed local HTTP daemon (ephemeral port + session API key via env)
+with YtdlmClient.start_daemon() as ytdlm:
+    # 1. Parsed HTTP stream or raw 20ms Opus frames (zero FFmpeg)
+    with ytdlm.open_http_stream("aqz-KE-bpKQ", smooth=True, guest_fallback=True) as stream:
+        chunk = stream.read(8192)
+    for i, frame in enumerate(ytdlm.iter_opus_frames("aqz-KE-bpKQ", max_buffer_sec=180)):
+        if i >= 20:
+            break
 
-# 1. Paced audio pipe (zero transcoding — read WebM/Opus bytes straight from stdout)
-proc = ytdlm.open_stream_pipe("aqz-KE-bpKQ", smooth=True, speed=1.0)
-chunk = proc.stdout.read(8192)
-proc.terminate()
-
-# 2. Livestream audio pipe & related videos
-live_proc = ytdlm.watch_live_pipe("<live_video_id_or_url>", smooth=True)
-live_proc.terminate()
-
-related = ytdlm.get_related("aqz-KE-bpKQ", limit=5, personalized=False)
-print([item["title"] for item in related.get("items", [])])
-
-# 3. Lossless video + audio download
-ytdlm.download_video("aqz-KE-bpKQ", output_path="./downloads", quality="1080p")
+    # 2. Livestream audio pipe, related videos & lossless video download
+    live_proc = ytdlm.watch_live_pipe("<live_video_id_or_url>", smooth=True)
+    live_proc.terminate()
+    related = ytdlm.get_related("aqz-KE-bpKQ", limit=5, personalized=False)
+    print([item["title"] for item in related.get("items", [])])
+    ytdlm.download_video("aqz-KE-bpKQ", output_path="./downloads", quality="1080p")
 ```
 
 See [`sdks/python/README.md`](./sdks/python/README.md) and [`sdks/python/audio_player.py`](./sdks/python/audio_player.py).
@@ -616,12 +701,20 @@ using Stream audioStream = await http.GetStreamAsync(streamUrl);
 Run the automated test suite ([`test/verify.js`](./test/verify.js)), which validates against Creative Commons / open-source benchmark media (Blender Foundation's *Big Buck Bunny*, `aqz-KE-bpKQ`):
 
 ```bash
+# Deterministic offline unit & security tests (zero network calls)
+npm run test:offline
+# Equivalent: node test/verify.js --offline
+
+# Full offline + CI-aware live integration suite
 npm test
+
+# Live verification using a stored OAuth profile (useful on Guest-restricted networks)
+node test/verify.js --live --profile-id <profile_id>
 ```
 
 The verification suite covers:
-- **Offline unit & security tests**: `ProfileStore` (AES-256-GCM encryption, per-profile AAD tamper rejection, `rotateMasterKey`, N:1 mapping, single-profile locks, IDOR-safe `deleteOwnProfile`), `SmoothStreamPacer` & `pipeSmooth`, `AudioQueue` & `QueueManager`, `PlayabilityError` classification, `parseLiveFmp4Segment` ISO BMFF splicing, Protobuf/SABR demuxing, WebM speed patching, pure-JS `muxer`, CLI `parseArgs`, fail-closed HTTP mutation guards, and zero-`child_process` supply-chain invariants.
-- **Live integration tests (CI-aware)**: `getInfo()`, `streamAudio(..., { smooth: true })`, `getRelatedVideos()`, `streamQueue()` auto-skipping unplayable/age-restricted tracks, `watchLive()` fMP4 splicing, `listFormats()`, `downloadVideo()`, `getSubtitles()`, `getPlaylist()`, and HTTP gateway endpoints.
+- **Offline unit & security tests (`--offline`)**: `fetchTextLargeHeaders` (>24 KB headers, gzip/deflate/brotli, decompressed zip-bomb cap, SSRF redirects), `isTransientNetworkError` / `isTransientHttpStatus`, `OpusFrameCache` & `extractOpusFramesFromCluster` & `[uint16 BE][Opus]` wire framing (`0ms` seek, dedup, keepalive/control), `ProfileStore` (AES-256-GCM encryption, per-profile AAD tamper rejection, `rotateMasterKey`, `activateUrl`, `fallbackToGuestOnProfileError`, `getStats()`, N:1 mapping, single-profile locks, IDOR-safe `deleteOwnProfile`), `SmoothStreamPacer` (`headroom`, `maxSpeed`, `setSpeed`, `setHeadroom`) & `pipeSmooth`, `AudioQueue` & `QueueManager`, `PlayabilityError` classification, `parseLiveFmp4Segment` ISO BMFF splicing, Protobuf/SABR demuxing, WebM speed patching, pure-JS `muxer`, CLI `parseArgs`, HTTP `/metrics`, `/users/:userId/profile`, `/profiles/:id/health`, fail-closed mutation guards, and zero-`child_process` / zero-`async_hooks` supply-chain invariants.
+- **Live integration tests (`--live`, default, CI-aware)**: `getInfo()`, `streamAudio(..., { smooth: true })`, `createOpusFrameStream()` + `seekInCache(0)`, HTTP `/stream?format=opus-frames` binary frame decoding, `?guestFallback=1` `X-Auth-Fallback` headers, `getRelatedVideos()`, `streamQueue()` auto-skipping unplayable/age-restricted tracks, `watchLive()` fMP4 splicing, `listFormats()`, `downloadVideo()`, `getSubtitles()`, `getPlaylist()`, and HTTP gateway endpoints. Pass `--profile-id <id>` or `--user-id <id>` when testing from networks where anonymous Guest playback hits `LOGIN_REQUIRED`.
 
 ---
 

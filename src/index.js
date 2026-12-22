@@ -30,12 +30,20 @@ const {
   resolveSabrContext,
   resolveMediaFormats,
   clearContextCache,
+  getContextCacheStats,
+  setPoTokenProvider,
 } = require('./innertube');
 const {
   decipherSabrUrl,
   getPlayerContext,
   clearDecipherCache,
+  getDecipherCacheStats,
 } = require('./decipher');
+const {
+  fetchTextLargeHeaders,
+  isTransientNetworkError,
+  isTransientHttpStatus,
+} = require('./http-safe');
 const { startServer } = require('./server');
 const {
   MIN_PLAYBACK_SPEED,
@@ -116,6 +124,14 @@ function getWatchLiveMod() {
   return _watchLiveMod;
 }
 
+let _opusFrameMod = null;
+function getOpusFrameMod() {
+  if (!_opusFrameMod) {
+    _opusFrameMod = require('./opus-frame-stream');
+  }
+  return _opusFrameMod;
+}
+
 /**
  * High-level helper to get clean track metadata + SABR stream info.
  */
@@ -142,6 +158,12 @@ async function getInfo(videoIdOrQuery, options = {}) {
     channels: ctx.channels,
     isGuest: ctx.isGuest,
     profileId: ctx.profileId || null,
+    ...(ctx.authFallback
+      ? {
+          authFallback: ctx.authFallback,
+          authFallbackReason: ctx.authFallbackReason || null,
+        }
+      : {}),
     isLive: Boolean(ctx.isLive),
     mode: ctx.mode,
     speed,
@@ -168,6 +190,17 @@ class Ytdlm {
       ...this.defaultOptions,
       ...options,
     });
+  }
+
+  createOpusFrameStream(videoIdOrQuery, options = {}) {
+    return getOpusFrameMod().createOpusFrameStream(videoIdOrQuery, {
+      ...this.defaultOptions,
+      ...options,
+    });
+  }
+
+  opusFrames(videoIdOrQuery, options = {}) {
+    return this.createOpusFrameStream(videoIdOrQuery, options);
   }
 
   watchLive(target, opts = {}) {
@@ -329,7 +362,13 @@ const api = {
   getInfo,
   resolveSabrContext,
   clearContextCache,
+  getContextCacheStats,
+  setPoTokenProvider,
   clearDecipherCache,
+  getDecipherCacheStats,
+  fetchTextLargeHeaders,
+  isTransientNetworkError,
+  isTransientHttpStatus,
   searchVideos,
   getRelatedVideos,
   extractVideoId,
@@ -384,6 +423,7 @@ const api = {
     decipherSabrUrl,
     getPlayerContext,
     clearDecipherCache,
+    getDecipherCacheStats,
   },
 };
 
@@ -428,6 +468,22 @@ defineLazyExports(api, getWatchLiveMod, [
   'watchlive',
   'resolveLiveContext',
   'parseLiveFmp4Segment',
+]);
+
+defineLazyExports(api, getOpusFrameMod, [
+  'OpusFrameCache',
+  'OpusFrameStream',
+  'createOpusFrameStream',
+  'createOpusFramesWireTransform',
+  'extractOpusFramesFromCluster',
+  'encodeOpusWireFrame',
+  'encodeOpusKeepalive',
+  'encodeOpusControlFrame',
+  'parseOpusWireFrames',
+  'OPUS_FRAMES_CONTENT_TYPE',
+  'OPUS_FRAME_KEEPALIVE',
+  'OPUS_FRAME_CONTROL',
+  'OPUS_SILENCE_FRAME',
 ]);
 
 module.exports = api;

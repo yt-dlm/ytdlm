@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const { Readable } = require('stream');
 const vm = require('vm');
+const zlib = require('zlib');
 const { createIsolatedVmContext } = require('../src/decipher');
 const {
   pbWrapLengthDelimited,
@@ -22,9 +23,12 @@ const {
 } = require('../src/video-downloader');
 const {
   fetchValidated,
+  fetchTextLargeHeaders,
   readResponseBytes,
   isAllowedYouTubeApiUrl,
   isAllowedThumbnailHost,
+  isTransientNetworkError,
+  isTransientHttpStatus,
 } = require('../src/http-safe');
 const { parseIsoBoxes, createSpliceState } = require('../src/watchlive');
 const { parseArgs } = require('../bin/ytdlm');
@@ -36,7 +40,9 @@ const {
   getRelatedVideos,
   resolveSabrContext,
   clearContextCache,
+  getContextCacheStats,
   clearDecipherCache,
+  getDecipherCacheStats,
   startServer,
   extractVideoId,
   sanitizeFilename,
@@ -72,6 +78,17 @@ const {
   watchlive,
   resolveLiveContext,
   parseLiveFmp4Segment,
+  OpusFrameCache,
+  OpusFrameStream,
+  createOpusFrameStream,
+  createOpusFramesWireTransform,
+  extractOpusFramesFromCluster,
+  encodeOpusWireFrame,
+  encodeOpusKeepalive,
+  encodeOpusControlFrame,
+  parseOpusWireFrames,
+  OPUS_FRAMES_CONTENT_TYPE,
+  OPUS_FRAME_CONTROL,
   PlayabilityError,
   PLAYABILITY_CODES,
   classifyPlayability,
@@ -79,6 +96,44 @@ const {
   protobuf,
   webm,
 } = require('../src/index');
+
+function parseVerifyCliArgs(argv) {
+  const opts = {
+    offline: false,
+    live: false,
+    profileId: null,
+    userId: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--offline') {
+      opts.offline = true;
+    } else if (arg === '--live') {
+      opts.live = true;
+    } else if (arg === '--profile-id') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --profile-id');
+      }
+      opts.profileId = next;
+    } else if (arg.startsWith('--profile-id=')) {
+      const val = arg.slice('--profile-id='.length);
+      if (!val) throw new Error('Missing value for --profile-id');
+      opts.profileId = val;
+    } else if (arg === '--user-id') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --user-id');
+      }
+      opts.userId = next;
+    } else if (arg.startsWith('--user-id=')) {
+      const val = arg.slice('--user-id='.length);
+      if (!val) throw new Error('Missing value for --user-id');
+      opts.userId = val;
+    }
+  }
+  return opts;
+}
 
 const unhandledRejections = [];
 process.on('unhandledRejection', reason => {
@@ -134,7 +189,7 @@ async function runOfflineUnitTests() {
   assert.strictEqual(extractVideoId('https://www.youtube.com/shorts/aqz-KE-bpKQ'), 'aqz-KE-bpKQ');
   assert.strictEqual(extractVideoId('https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ'), 'aqz-KE-bpKQ');
 
-  // Security: Zero child_process across src/ and bin/, zero transcode.js, zero long string literals
+  // Security: Zero child_process/async_hooks/AbortSignal.any across src/ and bin/, zero transcode.js, zero long string literals
   assert(!fs.existsSync(path.join(__dirname, '../src/transcode.js')), 'src/transcode.js must not exist');
   for (const dir of ['src', 'bin']) {
     const dirPath = path.join(__dirname, '..', dir);
@@ -142,6 +197,7 @@ async function runOfflineUnitTests() {
       if (!file.endsWith('.js') && !file.endsWith('.mjs')) continue;
       const content = fs.readFileSync(path.join(dirPath, file), 'utf8');
       assert(!content.includes('child_process'), `${dir}/${file} must not reference child_process`);
+      assert(!content.includes('async_hooks'), `${dir}/${file} must not reference async_hooks`);
       assert(!content.includes('AbortSignal.any'), `${dir}/${file} must not reference AbortSignal.any (Node 18 compat)`);
       const lines = content.split('\n');
       lines.forEach((line, idx) => {
@@ -155,9 +211,14 @@ async function runOfflineUnitTests() {
     }
   }
 
-  // Security: Check that innertube.js does not contain base64 credentials
+  // Security & Socket.dev hygiene: innertube.js must not contain base64 credentials or duplicate OAuth/config env reads
   const innertubeSrc = fs.readFileSync(path.join(__dirname, '../src/innertube.js'), 'utf8');
   assert(!innertubeSrc.includes("Buffer.from('ODYxNTU2NzA4NDU0"), 'innertube.js should not contain base64 credentials');
+  assert(!innertubeSrc.includes('YTDLM_OAUTH_CLIENT_ID'), 'innertube.js must import TV_OAUTH from profile-store');
+  assert(!innertubeSrc.includes('YTDLM_OAUTH_CLIENT_SECRET'), 'innertube.js must import TV_OAUTH from profile-store');
+  assert(!innertubeSrc.includes('YTDLM_CONFIG_DIR'), 'innertube.js must import getDefaultConfigDir from profile-store');
+  assert(!innertubeSrc.includes('oauth2/device/code'), 'innertube.js must import OAUTH_DEVICE_CODE_URL from profile-store');
+  assert(!innertubeSrc.includes('oauth2/token'), 'innertube.js must import OAUTH_TOKEN_URL from profile-store');
 
   // Security: Check that decipher.js does not use fs/os.tmpdir or expose host Function
   const decipherSrc = fs.readFileSync(path.join(__dirname, '../src/decipher.js'), 'utf8');
@@ -231,8 +292,8 @@ async function runOfflineUnitTests() {
     /Invalid corsOrigin/
   );
 
-  // Offline createSabrAudioStream pre-init destroy must never trigger UnhandledPromiseRejection
-  const preInitAborted = streamAudio('00000000000', { guest: true });
+  // Offline createSabrAudioStream pre-init destroy must never trigger UnhandledPromiseRejection (empty query stays 100% offline)
+  const preInitAborted = streamAudio('', { guest: true });
   preInitAborted.on('error', () => {});
   preInitAborted.destroy();
   await new Promise(r => setImmediate(r));
@@ -254,6 +315,33 @@ async function runOfflineUnitTests() {
       'Expected CSP containing default-src none'
     );
     assert.strictEqual(hRes.headers.get('cache-control'), 'no-store');
+    const hJson = await hRes.json();
+    assert.strictEqual(hJson.ok, true);
+    assert.strictEqual(hJson.version, '1.4.0');
+    assert.strictEqual(hJson.activeStreams, 0);
+    assert(hJson.maxConcurrentStreams > 0 && hJson.memoryRssBytes > 0);
+    assert(hJson.cacheStats && hJson.cacheStats.context && hJson.cacheStats.decipher, '/health must include cacheStats');
+
+    // GET /metrics must stay 100% lazy (profiles === null when ProfileStore was never accessed)
+    const metRes = await fetch(`${defaultSrv.url}/metrics`);
+    assert.strictEqual(metRes.status, 200);
+    const metJson = await metRes.json();
+    assert.strictEqual(metJson.ok, true);
+    assert.strictEqual(metJson.activeStreams, 0);
+    assert(metJson.memoryRssBytes > 0 && metJson.heapUsedBytes > 0);
+    assert(metJson.cacheStats && metJson.cacheStats.context && metJson.cacheStats.decipher);
+    assert.strictEqual(metJson.profiles, null, 'GET /metrics must not initialize ProfileStore when unused');
+    assert.strictEqual(metJson.activeQueues, 0);
+
+    // Admin routes remain fail-closed (404) when allowMutations is false
+    assert.strictEqual((await fetch(`${defaultSrv.url}/users/user_alice/profile`)).status, 404);
+    assert.strictEqual((await fetch(`${defaultSrv.url}/profiles/prof_alice/health`)).status, 404);
+
+    // Format parameter validation & single-track constraint for opus-frames
+    const badFmtRes = await fetch(`${defaultSrv.url}/stream?v=aqz-KE-bpKQ&format=invalid`);
+    assert.strictEqual(badFmtRes.status, 400);
+    const multiOpusRes = await fetch(`${defaultSrv.url}/stream?v=a,b&format=opus-frames`);
+    assert.strictEqual(multiOpusRes.status, 400);
 
     const postRes = await fetch(`${defaultSrv.url}/info?v=aqz-KE-bpKQ`, { method: 'POST' });
     assert.strictEqual(postRes.status, 405);
@@ -274,29 +362,6 @@ async function runOfflineUnitTests() {
     assert.deepStrictEqual(JSON.parse(maskedErrBody), { error: 'Internal Server Error' });
     assert(!maskedErrBody.includes('Invalid playlist'), '500 response must mask raw error details');
     assert(!maskedErrBody.includes('src/') && !maskedErrBody.includes('src\\') && !maskedErrBody.includes('at '));
-
-    // Failed /stream must return structured PlayabilityError (422) or masked 500 and never trigger UnhandledPromiseRejection
-    const failedStreamRes = await fetch(`${defaultSrv.url}/stream?v=00000000000&guest=1`, {
-      signal: AbortSignal.timeout(10000),
-    });
-    const failedStreamBody = await failedStreamRes.text();
-    const failedStreamJson = JSON.parse(failedStreamBody);
-    assert(
-      failedStreamRes.status === 422 || failedStreamRes.status === 500,
-      `Expected 422 or 500 for unavailable /stream, got ${failedStreamRes.status}: ${failedStreamBody}`
-    );
-    if (failedStreamRes.status === 422) {
-      assert.strictEqual(failedStreamJson.code, PLAYABILITY_CODES.UNAVAILABLE);
-      assert.strictEqual(failedStreamJson.skipRecommended, true);
-      assert.strictEqual(failedStreamJson.requiresLogin, false);
-    } else {
-      assert.deepStrictEqual(failedStreamJson, { error: 'Internal Server Error' });
-    }
-    assert(!failedStreamBody.includes('src/') && !failedStreamBody.includes('src\\') && !failedStreamBody.includes('at '));
-    await new Promise(r => setImmediate(r));
-    assert.strictEqual(unhandledRejections.length, 0, 'Failed /stream must not emit unhandledRejection');
-    const healthAfterStreamFail = await fetch(`${defaultSrv.url}/health`);
-    assert.strictEqual(healthAfterStreamFail.status, 200);
   } finally {
     await defaultSrv.close();
   }
@@ -310,6 +375,8 @@ async function runOfflineUnitTests() {
   try {
     const noKeyRes = await fetch(`${authSrv.url}/health`);
     assert.strictEqual(noKeyRes.status, 401);
+    const noKeyMetrics = await fetch(`${authSrv.url}/metrics`);
+    assert.strictEqual(noKeyMetrics.status, 401);
     const badLenKeyRes = await fetch(`${authSrv.url}/health`, {
       headers: { 'X-API-Key': 'short' },
     });
@@ -320,6 +387,10 @@ async function runOfflineUnitTests() {
     assert.strictEqual(okKeyRes.status, 200);
     assert.strictEqual(okKeyRes.headers.get('access-control-allow-origin'), 'http://localhost:3000');
     assert.strictEqual(okKeyRes.headers.get('vary'), 'Origin');
+    const okKeyMetrics = await fetch(`${authSrv.url}/metrics`, {
+      headers: { 'X-API-Key': 'test-secret-key' },
+    });
+    assert.strictEqual(okKeyMetrics.status, 200);
     const bearerRes = await fetch(`${authSrv.url}/health`, {
       headers: { Authorization: 'Bearer test-secret-key' },
     });
@@ -353,10 +424,39 @@ async function runOfflineUnitTests() {
   assert.strictEqual(isAllowedYouTubeApiUrl('https://www.youtube.com/youtubei/v1/player'), true);
   assert.strictEqual(isAllowedYouTubeApiUrl('http://www.youtube.com/youtubei/v1/player'), false);
 
+  let xOriginSeenAuth = 'UNSET';
+  let xOriginSeenProxy = 'UNSET';
+  let xOriginSeenCookie = 'UNSET';
+  const mockHttp2 = http.createServer((req, res) => {
+    xOriginSeenAuth = req.headers['authorization'] || null;
+    xOriginSeenProxy = req.headers['proxy-authorization'] || null;
+    xOriginSeenCookie = req.headers['cookie'] || null;
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('hop2-ok');
+  });
+  await new Promise(resolve => mockHttp2.listen(0, '127.0.0.1', resolve));
+  const mockHttp2Port = mockHttp2.address().port;
+  const gzipHello = zlib.gzipSync(Buffer.from('gzip-decompressed-ok'));
+  const gzipBomb = zlib.gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x41));
+
   const mockHttp = http.createServer((req, res) => {
     if (req.url === '/redir') {
       res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
       res.end();
+    } else if (req.url === '/redir-xorigin') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${mockHttp2Port}/dest` });
+      res.end();
+    } else if (req.url === '/large-hdr') {
+      const hdrs = { 'Content-Type': 'text/plain' };
+      for (let i = 0; i < 30; i++) hdrs[`X-Big-${i}`] = 'v'.repeat(1000);
+      res.writeHead(200, hdrs);
+      res.end('large-headers-ok');
+    } else if (req.url === '/gzip') {
+      res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Type': 'text/plain' });
+      res.end(gzipHello);
+    } else if (req.url === '/zipbomb') {
+      res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Type': 'text/plain' });
+      res.end(gzipBomb);
     } else if (req.url === '/big') {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
       res.end(Buffer.alloc(2048, 0x41));
@@ -368,6 +468,7 @@ async function runOfflineUnitTests() {
   await new Promise(resolve => mockHttp.listen(0, '127.0.0.1', resolve));
   try {
     const mockBase = `http://127.0.0.1:${mockHttp.address().port}`;
+    const allowLocal = u => u.startsWith('http://127.0.0.1:');
     await assert.rejects(
       () => fetchValidated(`${mockBase}/redir`, {}, u => u.startsWith(mockBase)),
       /Blocked redirect URL/
@@ -377,9 +478,69 @@ async function runOfflineUnitTests() {
       () => readResponseBytes(bigResp, 1024),
       /Response exceeds size limit/
     );
+
+    // fetchTextLargeHeaders: >24KB headers pass at 65536 & fail at 16384, gzip, zip-bomb cap, SSRF & cross-origin stripping
+    const largeHdrRes = await fetchTextLargeHeaders(`${mockBase}/large-hdr`, allowLocal, {
+      maxHeaderSize: 65536,
+      timeoutMs: 5000,
+    });
+    assert.strictEqual(largeHdrRes.ok, true);
+    assert.strictEqual(largeHdrRes.text, 'large-headers-ok');
+    await assert.rejects(
+      () => fetchTextLargeHeaders(`${mockBase}/large-hdr`, allowLocal, {
+        maxHeaderSize: 16384,
+        timeoutMs: 5000,
+      }),
+      err => err && (err.code === 'HPE_HEADER_OVERFLOW' || /header/i.test(err.message))
+    );
+    const gzRes = await fetchTextLargeHeaders(`${mockBase}/gzip`, allowLocal, { timeoutMs: 5000 });
+    assert.strictEqual(gzRes.text, 'gzip-decompressed-ok');
+    await assert.rejects(
+      () => fetchTextLargeHeaders(`${mockBase}/zipbomb`, allowLocal, { maxBytes: 4096, timeoutMs: 5000 }),
+      /Response exceeds size limit/
+    );
+    await assert.rejects(
+      () => fetchTextLargeHeaders(`${mockBase}/redir`, allowLocal, { timeoutMs: 5000 }),
+      /Blocked redirect URL/
+    );
+    const xOriginRes = await fetchTextLargeHeaders(`${mockBase}/redir-xorigin`, allowLocal, {
+      headers: {
+        Authorization: 'Bearer secret-token',
+        'Proxy-Authorization': 'Basic secret-proxy',
+        Cookie: 'sid=secret-cookie',
+      },
+      timeoutMs: 5000,
+    });
+    assert.strictEqual(xOriginRes.text, 'hop2-ok');
+    assert.strictEqual(xOriginSeenAuth, null, 'Authorization must be stripped on cross-origin redirect');
+    assert.strictEqual(xOriginSeenProxy, null, 'Proxy-Authorization must be stripped on cross-origin redirect');
+    assert.strictEqual(xOriginSeenCookie, null, 'Cookie must be stripped on cross-origin redirect');
   } finally {
+    if (typeof mockHttp.closeAllConnections === 'function') mockHttp.closeAllConnections();
+    if (typeof mockHttp2.closeAllConnections === 'function') mockHttp2.closeAllConnections();
     await new Promise(resolve => mockHttp.close(resolve));
+    await new Promise(resolve => mockHttp2.close(resolve));
   }
+
+  // Transient HTTP & network error classification unit checks
+  for (const s of [408, 429, 500, 502, 503, 504]) {
+    assert.strictEqual(isTransientHttpStatus(s), true, `Expected HTTP ${s} to be transient`);
+  }
+  for (const s of [200, 400, 401, 403, 404, 422]) {
+    assert.strictEqual(isTransientHttpStatus(s), false, `Expected HTTP ${s} not to be transient`);
+  }
+  assert.strictEqual(isTransientNetworkError(Object.assign(new Error('x'), { code: 'ENETUNREACH' })), true);
+  assert.strictEqual(isTransientNetworkError(Object.assign(new Error('x'), { code: 'HPE_HEADER_OVERFLOW' })), true);
+  assert.strictEqual(isTransientNetworkError(Object.assign(new Error('x'), { code: 'UND_ERR_CONNECT_TIMEOUT' })), true);
+  assert.strictEqual(isTransientNetworkError(Object.assign(new Error('x'), { name: 'TimeoutError' })), true);
+  assert.strictEqual(isTransientNetworkError(new Error('fetch failed')), true);
+  assert.strictEqual(
+    isTransientNetworkError(new AggregateError([Object.assign(new Error('net'), { code: 'ECONNRESET' })], 'agg')),
+    true
+  );
+  const cyclicErr = new Error('permanent error');
+  cyclicErr.cause = cyclicErr;
+  assert.strictEqual(isTransientNetworkError(cyclicErr), false);
 
   // Format expression parser (yt-dlp compatible)
   assert.deepStrictEqual(parseFormatExpression('best'), {
@@ -816,6 +977,28 @@ async function runOfflineUnitTests() {
   assert.strictEqual(pQueueStream.autoQueue, false);
   assert.deepStrictEqual(pQueueStream.positional, ['stream', 'aqz-KE-bpKQ']);
 
+  // CLI parseArgs: v1.4 flags (--guest-fallback, --opus-frames, --max-buffer-sec, --smooth-headroom, --smooth-max-speed, --max-retries, --allow-mutations)
+  const pV14Stream = parseArgs([
+    'stream', '--guest-fallback', '--opus-frames', '--max-buffer-sec', '120',
+    '--smooth', '--smooth-headroom', '2.0', '--smooth-max-speed', '2.0',
+    '--max-retries', '10', '--', 'aqz-KE-bpKQ',
+  ]);
+  assert.strictEqual(pV14Stream.command, 'stream');
+  assert.strictEqual(pV14Stream.guestFallback, true);
+  assert.strictEqual(pV14Stream.opusFrames, true);
+  assert.strictEqual(pV14Stream.maxBufferSec, 120);
+  assert.strictEqual(pV14Stream.smoothHeadroom, 2.0);
+  assert.strictEqual(pV14Stream.smoothMaxSpeed, 2.0);
+  assert.strictEqual(pV14Stream.maxRetries, 10);
+  assert.deepStrictEqual(pV14Stream.positional, ['aqz-KE-bpKQ']);
+  const pV14Serve = parseArgs(['serve', '--allow-mutations', '--guest-fallback']);
+  assert.strictEqual(pV14Serve.command, 'serve');
+  assert.strictEqual(pV14Serve.allowMutations, true);
+  assert.strictEqual(pV14Serve.guestFallback, true);
+  assert.throws(() => parseArgs(['stream', '--max-buffer-sec', '1', 'aqz-KE-bpKQ']), /Out of range/);
+  assert.throws(() => parseArgs(['stream', '--smooth-headroom', '9.0', 'aqz-KE-bpKQ']), /Out of range/);
+  assert.throws(() => parseArgs(['stream', '--max-retries', '99', 'aqz-KE-bpKQ']), /Out of range/);
+
   // ── ProfileStore offline crypto, RBAC/IDOR, locks & key-rotation tests ──
   const backendsToTest = ['file'];
   if (isSqliteAvailable()) backendsToTest.push('sqlite');
@@ -978,6 +1161,68 @@ async function runOfflineUnitTests() {
       const tokReopened = await reopened.getValidAccessTokenForProfile('prof_alice');
       assert.strictEqual(tokReopened.accessToken, secretAccess);
 
+      // P0.3 fallbackToGuestOnProfileError + getStats() + checkProfileHealth() + startProfileLogin activateUrl
+      const fbMissing = await reopened.resolveAccessToken({
+        profileId: 'missing_prof_id',
+        fallbackToGuestOnProfileError: true,
+      });
+      assert.strictEqual(fbMissing.isGuest, true);
+      assert.strictEqual(fbMissing.accessToken, null);
+      assert.strictEqual(fbMissing.authFallback, 'guest');
+      assert.strictEqual(fbMissing.authFallbackReason, PROFILE_ERROR_CODES.PROFILE_NOT_FOUND);
+
+      const fbUnmapped = await reopened.resolveAccessToken({
+        userId: 'user_never_mapped',
+        fallbackToGuestOnProfileError: true,
+      });
+      assert.strictEqual(fbUnmapped.authFallback, 'guest');
+      assert.strictEqual(fbUnmapped.authFallbackReason, PROFILE_ERROR_CODES.PROFILE_NOT_FOUND);
+
+      const fbInvalid = await reopened.resolveAccessToken({
+        profileId: '../bad',
+        fallbackToGuestOnProfileError: true,
+      });
+      assert.strictEqual(fbInvalid.authFallback, 'guest');
+      assert.strictEqual(fbInvalid.authFallbackReason, PROFILE_ERROR_CODES.INVALID_PROFILE_ID);
+
+      const psStats = await reopened.getStats();
+      assert.strictEqual(psStats.totalProfiles, 2);
+      assert.strictEqual(psStats.activeProfiles, 2);
+      assert.strictEqual(psStats.revokedProfiles, 0);
+      assert.strictEqual(psStats.mappedUsers, 1);
+      assert.strictEqual(psStats.backend, backend);
+
+      const okHealth = await reopened.checkProfileHealth('prof_alice');
+      assert.strictEqual(okHealth.ok, true);
+      assert.strictEqual(okHealth.status, 'active');
+      assert.strictEqual(okHealth.errorCode, null);
+      assert(!JSON.stringify(okHealth).includes(secretAccess), 'checkProfileHealth must never leak tokens');
+      const missHealth = await reopened.checkProfileHealth('missing_prof_id');
+      assert.strictEqual(missHealth.ok, false);
+      assert.strictEqual(missHealth.errorCode, PROFILE_ERROR_CODES.PROFILE_NOT_FOUND);
+
+      if (backend === 'file') {
+        const origFetch = global.fetch;
+        global.fetch = async () => new Response(
+          JSON.stringify({
+            device_code: 'mock-dev-code',
+            user_code: 'ABCD-EFGH',
+            verification_url: 'https://www.google.com/device',
+            expires_in: 1800,
+            interval: 5,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+        try {
+          const pendingLogin = await reopened.startProfileLogin({ profileId: 'prof_login_test', label: 'Test' });
+          assert.strictEqual(pendingLogin.activateUrl, 'https://www.youtube.com/activate');
+          assert.strictEqual(pendingLogin.verificationUrl, 'https://www.google.com/device');
+          assert.strictEqual(pendingLogin.userCode, 'ABCD-EFGH');
+        } finally {
+          global.fetch = origFetch;
+        }
+      }
+
       // Own-profile self-delete clears lock & mapping
       await reopened.lockUserProfile('user_alice', 'prof_alice');
       const selfDel = await reopened.deleteOwnProfile('user_alice', null, { revokeRemote: false });
@@ -1032,6 +1277,134 @@ async function runOfflineUnitTests() {
   bpPacer.destroy();
   assert.strictEqual(bpPacer._timer, null, 'destroy() must clear active timer');
   assert.strictEqual(bpPacer._bufferedBytes, 0, 'destroy() must clear internal buffer');
+
+  // SmoothStreamPacer maxSpeed, headroom 3.5, setSpeed, setHeadroom
+  const tunedPacer = new SmoothStreamPacer({
+    bitrate: 160000,
+    speed: 1.0,
+    maxSpeed: 2.0,
+    headroom: 3.5,
+  });
+  assert.strictEqual(tunedPacer.maxSpeed, 2.0);
+  assert.strictEqual(tunedPacer.headroom, 3.5);
+  assert.strictEqual(tunedPacer.getStats().effectiveSpeed, 2.0);
+  assert.strictEqual(tunedPacer.bytesPerSecond, Math.round((160000 / 8) * 2.0 * 3.5));
+  tunedPacer.setSpeed(3.0);
+  assert.strictEqual(tunedPacer.speed, 3.0);
+  assert.strictEqual(tunedPacer.getStats().effectiveSpeed, 3.0);
+  assert.strictEqual(tunedPacer.bytesPerSecond, Math.round((160000 / 8) * 3.0 * 3.5));
+  tunedPacer.setHeadroom(2.0);
+  assert.strictEqual(tunedPacer.headroom, 2.0);
+  assert.strictEqual(tunedPacer.bytesPerSecond, Math.round((160000 / 8) * 3.0 * 2.0));
+  tunedPacer.setHeadroom(9.0);
+  assert.strictEqual(tunedPacer.headroom, 4.0, 'Headroom must clamp at 4.0');
+  tunedPacer.destroy();
+
+  // ── OpusFrameCache, extractOpusFramesFromCluster, wire framing & OpusFrameStream offline tests ──
+  const sampleOpusCluster = new Uint8Array([
+    0x1f, 0x43, 0xb6, 0x75, 0x9b,
+    0xe7, 0x81, 0x64, // cluster timecode = 100ms
+    0xa3, 0x88, 0x81, 0x00, 0x00, 0x80, 0xf8, 0xaa, 0xbb, 0xcc, // SimpleBlock relTc=0 (100ms)
+    0xa0, 0x8a, 0xa1, 0x88, 0x81, 0x00, 0x14, 0x80, 0xf8, 0xdd, 0xee, 0xff, // BlockGroup -> Block relTc=20 (120ms)
+  ]);
+  const extractedFrames = extractOpusFramesFromCluster(sampleOpusCluster);
+  assert.strictEqual(extractedFrames.length, 2, 'Expected 2 Opus frames from SimpleBlock + BlockGroup');
+  assert.strictEqual(extractedFrames[0].timestampMs, 100);
+  assert.strictEqual(extractedFrames[0].durationMs, 20);
+  assert.deepStrictEqual(Array.from(extractedFrames[0].frame), [0xf8, 0xaa, 0xbb, 0xcc]);
+  assert.strictEqual(extractedFrames[1].timestampMs, 120);
+  assert.deepStrictEqual(Array.from(extractedFrames[1].frame), [0xf8, 0xdd, 0xee, 0xff]);
+
+  // Malformed clusters (huge VINTs, 0-length lacing, truncated SimpleBlock, Infinity timecode, invalid Opus TOC) must never throw or OOM
+  const malformedClusters = [
+    new Uint8Array(0),
+    new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xa3, 0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+    Buffer.concat([
+      Buffer.from([0x1f, 0x43, 0xb6, 0x75, 0xff, 0xe7, 0x47, 0xd0]),
+      Buffer.alloc(2000, 0xff),
+      Buffer.from([0xa3, 0x86, 0x81, 0x00, 0x00, 0x80, 0xf8, 0x01]),
+    ]),
+    new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x85, 0xa3, 0x83, 0x81, 0x00, 0x00]),
+    new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x87, 0xa3, 0x85, 0x81, 0x00, 0x00, 0x04, 0xff]),
+    new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x8f, 0xa3, 0x8d, 0x81, 0x00, 0x00, 0x06, 0x05, 0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+    new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xa3, 0x88, 0x81, 0x00, 0x00, 0x80, 0xff, 0x00, 0xff, 0x3f]),
+  ];
+  for (const badCluster of malformedClusters) {
+    assert(Array.isArray(extractOpusFramesFromCluster(badCluster)));
+  }
+
+  // OpusFrameCache: deduplication, bounded history pruning, 0ms binary-search seek hit & miss
+  const opusCache = new OpusFrameCache({ maxBufferSec: 5, keepHistorySec: 2 });
+  for (let i = 0; i < 260; i++) {
+    assert.strictEqual(
+      opusCache.appendFrame({ frame: Buffer.from([0xf8, i & 0xff, 0x01]), timestampMs: i * 20, durationMs: 20 }),
+      true
+    );
+  }
+  assert.strictEqual(opusCache.isFull(), true, 'Cache must report full at >= maxBufferSec');
+  assert.strictEqual(
+    opusCache.appendFrame({ frame: Buffer.from([0xf8, 0x00, 0x01]), timestampMs: 259 * 20, durationMs: 20 }),
+    false,
+    'Duplicate timestamp must be skipped'
+  );
+  assert.strictEqual(opusCache.getStats().duplicatesSkipped, 1);
+
+  for (let i = 0; i < 150; i++) opusCache.pop(); // currentTimestampMs = 149 * 20 = 2980ms; retained history >= 980ms
+  assert(opusCache.historyMs <= 2020, `keepHistorySec bound exceeded: ${opusCache.historyMs}ms`);
+  assert.strictEqual(opusCache.seek(1200), true, 'Seek inside retained history must hit');
+  assert.strictEqual(opusCache.pop().timestampMs, 1200);
+  assert.strictEqual(opusCache.seek(4000), true, 'Forward seek inside buffered window must hit');
+  assert.strictEqual(opusCache.pop().timestampMs, 4000);
+  assert.strictEqual(opusCache.seek(0), false, 'Seek before evicted history must miss');
+  assert.strictEqual(opusCache.seek(999999), false, 'Seek past cached tail must miss');
+
+  // Wire framing: encode/parse round-trip, partial remainder, keepalive, 16KB cap, uint16 bounds, Transform auto-EOF
+  const wireF1 = encodeOpusWireFrame(Buffer.from([0xf8, 0x01, 0x02]));
+  const wireKa = encodeOpusKeepalive();
+  const wireCtrl = encodeOpusControlFrame({ type: 'info', itag: 251 });
+  const wireAll = Buffer.concat([wireF1, wireKa, wireCtrl, wireF1.subarray(0, 3)]);
+  const parsedWire = parseOpusWireFrames(wireAll);
+  assert.strictEqual(parsedWire.frames.length, 3);
+  assert.strictEqual(parsedWire.frames[0].type, 'frame');
+  assert.deepStrictEqual(Array.from(parsedWire.frames[0].frame), [0xf8, 0x01, 0x02]);
+  assert.strictEqual(parsedWire.frames[1].type, 'keepalive');
+  assert.strictEqual(parsedWire.frames[2].type, 'control');
+  assert.deepStrictEqual(parsedWire.frames[2].data, { type: 'info', itag: 251 });
+  assert.strictEqual(parsedWire.remainder.length, 3);
+  assert.throws(() => encodeOpusWireFrame(Buffer.alloc(0)), RangeError);
+  assert.throws(() => encodeOpusWireFrame(Buffer.alloc(OPUS_FRAME_CONTROL)), RangeError);
+  assert.throws(() => encodeOpusControlFrame({ x: 'a'.repeat(16385) }), RangeError);
+  assert.throws(() => parseOpusWireFrames(Buffer.from([0xff, 0xff, 0x40, 0x01])), RangeError);
+
+  const wireXform = createOpusFramesWireTransform({ emitControlFrames: true });
+  const wireChunks = [];
+  await new Promise((resolve, reject) => {
+    wireXform.on('data', c => wireChunks.push(c));
+    wireXform.on('error', reject);
+    wireXform.on('end', resolve);
+    wireXform.write({ frame: Buffer.from([0xf8, 0x11, 0x22]) });
+    wireXform.write({ type: 'keepalive' });
+    wireXform.write({ type: 'control', data: { type: 'meta', ok: true } });
+    wireXform.end();
+  });
+  const xformParsed = parseOpusWireFrames(Buffer.concat(wireChunks));
+  assert.strictEqual(xformParsed.remainder.length, 0);
+  assert.strictEqual(xformParsed.frames.length, 4);
+  assert.strictEqual(xformParsed.frames[0].type, 'frame');
+  assert.strictEqual(xformParsed.frames[1].type, 'keepalive');
+  assert.strictEqual(xformParsed.frames[2].data.type, 'meta');
+  assert.strictEqual(xformParsed.frames[3].data.type, 'eof');
+
+  // OpusFrameStream destroy clears pacing timers cleanly
+  const pacedOpus = new OpusFrameStream({ paced: true, maxBufferSec: 10, keepHistorySec: 5 });
+  for (let i = 0; i < 10; i++) {
+    pacedOpus.appendFrame({ frame: Buffer.from([0xf8, 0x01, i]), timestampMs: i * 20, durationMs: 20 });
+  }
+  pacedOpus.on('data', () => {});
+  await new Promise(r => setTimeout(r, 15));
+  pacedOpus.destroy();
+  assert.strictEqual(pacedOpus._paceTimer, null, 'OpusFrameStream destroy() must clear pace timer');
+  assert.strictEqual(pacedOpus.cache.bufferedFrames, 0);
 
   let sourceDestroyed = false;
   const mockSrc = new Readable({
@@ -1292,6 +1665,47 @@ async function runOfflineUnitTests() {
     assert.strictEqual(profListJson.profiles.length, 1);
     assert.strictEqual(profListJson.profiles[0].id, 'prof_alice');
 
+    // GET /users/:userId/profile (200 safe metadata, 404 unmapped, zero tokens) & GET /profiles/:id/health (200 / 404) & GET /metrics
+    const userProfRes = await fetch(`${mutSrv.url}/users/user_alice/profile`, {
+      headers: { 'X-API-Key': 'mut-secret-key' },
+    });
+    assert.strictEqual(userProfRes.status, 200);
+    const userProfText = await userProfRes.text();
+    assert(!userProfText.includes('ya29.http-secret-never-leak'), 'GET /users/:userId/profile must never leak raw tokens');
+    const userProfJson = JSON.parse(userProfText);
+    assert.strictEqual(userProfJson.userId, 'user_alice');
+    assert.strictEqual(userProfJson.profile.id, 'prof_alice');
+
+    const userProfMiss = await fetch(`${mutSrv.url}/users/unmapped_user_xyz/profile`, {
+      headers: { 'X-API-Key': 'mut-secret-key' },
+    });
+    assert.strictEqual(userProfMiss.status, 404);
+    assert.strictEqual((await userProfMiss.json()).code, PROFILE_ERROR_CODES.PROFILE_NOT_FOUND);
+
+    const profHealthOk = await fetch(`${mutSrv.url}/profiles/prof_alice/health`, {
+      headers: { 'X-API-Key': 'mut-secret-key' },
+    });
+    assert.strictEqual(profHealthOk.status, 200);
+    const profHealthOkText = await profHealthOk.text();
+    assert(!profHealthOkText.includes('ya29.http-secret-never-leak'), 'GET /profiles/:id/health must never leak tokens');
+    const profHealthOkJson = JSON.parse(profHealthOkText);
+    assert.strictEqual(profHealthOkJson.ok, true);
+    assert.strictEqual(profHealthOkJson.profileId, 'prof_alice');
+
+    const profHealthMiss = await fetch(`${mutSrv.url}/profiles/missing_prof_xyz/health`, {
+      headers: { 'X-API-Key': 'mut-secret-key' },
+    });
+    assert.strictEqual(profHealthMiss.status, 404);
+    assert.strictEqual((await profHealthMiss.json()).code, PROFILE_ERROR_CODES.PROFILE_NOT_FOUND);
+
+    const mutMetricsRes = await fetch(`${mutSrv.url}/metrics`, {
+      headers: { 'X-API-Key': 'mut-secret-key' },
+    });
+    assert.strictEqual(mutMetricsRes.status, 200);
+    const mutMetricsJson = await mutMetricsRes.json();
+    assert.strictEqual(mutMetricsJson.ok, true);
+    assert.strictEqual(mutMetricsJson.profiles.totalProfiles, 1);
+
     // IDOR check: user_bob deleting user_alice's profile -> 403 FORBIDDEN_PROFILE_ACCESS
     const idorRes = await fetch(
       `${mutSrv.url}/users/user_bob/profile?profileId=prof_alice&revokeRemote=0`,
@@ -1348,19 +1762,42 @@ async function runOfflineUnitTests() {
 
   clearContextCache();
   clearDecipherCache();
+  assert.strictEqual(getContextCacheStats().size, 0);
+  assert.strictEqual(getDecipherCacheStats().size, 0);
 
-  console.log('Offline Protobuf, UMP, WebM, Muxer, ProfileStore, Smooth, Queue, WatchLive, CLI & Security unit tests OK.');
+  console.log('Offline Protobuf, UMP, WebM, Muxer, ProfileStore, Smooth, OpusFrame, Queue, WatchLive, CLI & Security unit tests OK.');
 }
 
 async function runVerification() {
+  const cli = parseVerifyCliArgs(process.argv.slice(2));
   await runOfflineUnitTests();
+
+  if (cli.offline) {
+    assert.strictEqual(unhandledRejections.length, 0, 'Unexpected unhandledRejection during offline tests');
+    console.log('\nALL OFFLINE YTDLM VERIFICATION TESTS PASSED!');
+    return;
+  }
+
+  const hasCustomAuth = Boolean(cli.profileId || cli.userId);
+  const liveAuthOpts = hasCustomAuth
+    ? {
+        ...(cli.profileId ? { profileId: cli.profileId } : {}),
+        ...(cli.userId ? { userId: cli.userId } : {}),
+      }
+    : { guest: true };
+  const liveAuthQs = hasCustomAuth
+    ? [
+        cli.profileId ? `profile=${encodeURIComponent(cli.profileId)}` : '',
+        cli.userId ? `user=${encodeURIComponent(cli.userId)}` : '',
+      ].filter(Boolean).join('&')
+    : 'guest=1';
 
   // Creative Commons Attribution 3.0 benchmark: Blender Foundation - Big Buck Bunny
   const testVideoId = 'aqz-KE-bpKQ';
   try {
-    console.log('\n=== [1/5] Testing getInfo() (Guest TVHTML5 SABR 251) ===');
+    console.log('\n=== [1/5] Testing getInfo() (TVHTML5 SABR 251) ===');
     const t0 = Date.now();
-    const info = await getInfo(testVideoId, { itag: 251, guest: true, speed: '1,25' });
+    const info = await getInfo(testVideoId, { itag: 251, ...liveAuthOpts, speed: '1,25' });
     console.log(`Resolved in ${Date.now() - t0}ms:`, {
       videoId: info.videoId,
       title: info.title,
@@ -1375,22 +1812,24 @@ async function runVerification() {
     });
 
     assert.strictEqual(info.videoId, testVideoId);
-    assert.strictEqual(info.isGuest, true);
+    if (!hasCustomAuth) {
+      assert.strictEqual(info.isGuest, true);
+    }
     assert.strictEqual(info.itag, 251);
     assert.strictEqual(info.speed, 1.25);
 
-    const ctx1 = await resolveSabrContext(testVideoId, { itag: 251, guest: true });
+    const ctx1 = await resolveSabrContext(testVideoId, { itag: 251, ...liveAuthOpts });
     const tCache0 = Date.now();
-    const ctx2 = await resolveSabrContext(testVideoId, { itag: 251, guest: true });
+    const ctx2 = await resolveSabrContext(testVideoId, { itag: 251, ...liveAuthOpts });
     const cacheElapsed = Date.now() - tCache0;
     assert(cacheElapsed < 20, `Expected LRU context cache hit < 20ms, got ${cacheElapsed}ms`);
     assert.strictEqual(ctx1.videoId, ctx2.videoId);
     assert.strictEqual(ctx1.sabrUrl, ctx2.sabrUrl);
     console.log(`LRU context cache hit verified in ${cacheElapsed}ms.`);
 
-    console.log('\n=== [2/5] Testing streamAudio() Real-Time Live Pipe (Raw + Smooth) ===');
+    console.log('\n=== [2/5] Testing streamAudio() Real-Time Live Pipe (Raw + Smooth + OpusFrameStream) ===');
     const streamStart = Date.now();
-    const liveStream = streamAudio(testVideoId, { itag: 251, guest: true });
+    const liveStream = streamAudio(testVideoId, { itag: 251, ...liveAuthOpts });
 
     let firstByteMs = null;
     let totalBytes = 0;
@@ -1427,7 +1866,7 @@ async function runVerification() {
     assert.strictEqual(firstChunk[3], 0xa3);
 
     // Also verify smooth: true real-time paced audio stream
-    const smoothStream = streamAudio(testVideoId, { itag: 251, guest: true, smooth: true });
+    const smoothStream = streamAudio(testVideoId, { itag: 251, ...liveAuthOpts, smooth: true });
     let smoothFirst = null;
     let smoothBytes = 0;
     let smoothChunks = 0;
@@ -1452,8 +1891,57 @@ async function runVerification() {
     assert.strictEqual(smoothFirst[3], 0xa3);
     console.log(`streamAudio(smooth: true) OK: ${smoothChunks} chunks (${(smoothBytes / 1024).toFixed(1)} KB).`);
 
-    console.log('\n=== [3/5] Testing HTTP Server (/info & /stream with speed=1.50) ===');
-    const srv = await startServer({ port: 0, host: '127.0.0.1' });
+    // Live createOpusFrameStream + 0ms seekInCache(0)
+    const liveOpus = createOpusFrameStream(testVideoId, {
+      ...liveAuthOpts,
+      maxBufferSec: 20,
+      keepHistorySec: 10,
+    });
+    const pulledFrames = [];
+    let seekDone = false;
+    let postSeekFrame = null;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        liveOpus.destroy();
+        reject(new Error('Live createOpusFrameStream timed out'));
+      }, 25000);
+      liveOpus.on('data', entry => {
+        assert(Buffer.isBuffer(entry.frame) && entry.frame.length > 0, 'Expected non-empty Opus frame Buffer');
+        if (!seekDone) {
+          pulledFrames.push(entry);
+          if (pulledFrames.length >= 20) {
+            seekDone = true;
+            const didSeek = liveOpus.seekInCache(0);
+            assert.strictEqual(didSeek, true, 'Expected live seekInCache(0) === true');
+          }
+        } else {
+          postSeekFrame = entry;
+          clearTimeout(timer);
+          liveOpus.destroy();
+          resolve();
+        }
+      });
+      liveOpus.on('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      liveOpus.on('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    assert(pulledFrames.length >= 20, `Expected >= 20 live Opus frames, got ${pulledFrames.length}`);
+    assert(postSeekFrame && postSeekFrame.timestampMs <= pulledFrames[0].timestampMs + 20, 'Post-seek frame must restart at start');
+    console.log(`createOpusFrameStream live OK: ${pulledFrames.length} frames pulled, seekInCache(0) -> ts=${postSeekFrame.timestampMs}ms.`);
+
+    console.log('\n=== [3/5] Testing HTTP Server (/info, /stream WebM & opus-frames, guestFallback, Playability 422) ===');
+    const livePsTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytdlm-live-ps-'));
+    const liveTmpStore = new ProfileStore({
+      configDir: livePsTmpDir,
+      backend: 'file',
+      masterKey: 'live-test-master-key-123456',
+    });
+    const srv = await startServer({ port: 0, host: '127.0.0.1', profileStore: liveTmpStore });
     const actualPort = srv.server.address().port;
     const baseUrl = `http://127.0.0.1:${actualPort}`;
     console.log(`Server started at ${baseUrl}`);
@@ -1463,9 +1951,9 @@ async function runVerification() {
       assert.strictEqual(healthResp.status, 200);
       const healthJson = await healthResp.json();
       assert.strictEqual(healthJson.ok, true);
-      assert.strictEqual(healthJson.version, '1.3.0');
+      assert.strictEqual(healthJson.version, '1.4.0');
 
-      const infoResp = await fetch(`${baseUrl}/info?v=${testVideoId}&itag=251&guest=1&speed=1,50`);
+      const infoResp = await fetch(`${baseUrl}/info?v=${testVideoId}&itag=251&${liveAuthQs}&speed=1,50`);
       assert.strictEqual(infoResp.status, 200);
       const infoJson = await infoResp.json();
       assert.strictEqual(infoJson.videoId, testVideoId);
@@ -1473,8 +1961,40 @@ async function runVerification() {
       assert.strictEqual(infoJson.speed, 1.5);
       console.log('HTTP /info OK:', infoJson.title, `(${infoJson.mode}, speed=${infoJson.speed}x)`);
 
+      // Live guestFallback=1 with nonexistent profile -> HTTP 200 + X-Auth-Fallback headers
+      const fbResp = await fetch(`${baseUrl}/info?v=${testVideoId}&profile=nonexistent_prof_xyz&guestFallback=1`);
+      assert.strictEqual(fbResp.status, 200);
+      assert.strictEqual(fbResp.headers.get('x-auth-fallback'), 'guest');
+      assert.strictEqual(fbResp.headers.get('x-auth-fallback-reason'), 'PROFILE_NOT_FOUND');
+      const fbJson = await fbResp.json();
+      assert.strictEqual(fbJson.videoId, testVideoId);
+      assert.strictEqual(fbJson.authFallback, 'guest');
+      assert.strictEqual(fbJson.authFallbackReason, 'PROFILE_NOT_FOUND');
+      console.log('HTTP /info ?guestFallback=1 headers & JSON verified.');
+
+      // Live unavailable /stream returns structured PlayabilityError (422) and never emits unhandledRejection
+      const failedStreamRes = await fetch(`${baseUrl}/stream?v=00000000000&guest=1`, {
+        signal: AbortSignal.timeout(10000),
+      });
+      const failedStreamBody = await failedStreamRes.text();
+      const failedStreamJson = JSON.parse(failedStreamBody);
+      assert(
+        failedStreamRes.status === 422 || failedStreamRes.status === 500,
+        `Expected 422 or 500 for unavailable /stream, got ${failedStreamRes.status}: ${failedStreamBody}`
+      );
+      if (failedStreamRes.status === 422) {
+        assert.strictEqual(failedStreamJson.code, PLAYABILITY_CODES.UNAVAILABLE);
+        assert.strictEqual(failedStreamJson.skipRecommended, true);
+        assert.strictEqual(failedStreamJson.requiresLogin, false);
+      } else {
+        assert.deepStrictEqual(failedStreamJson, { error: 'Internal Server Error' });
+      }
+      assert(!failedStreamBody.includes('src/') && !failedStreamBody.includes('src\\') && !failedStreamBody.includes('at '));
+      await new Promise(r => setImmediate(r));
+      assert.strictEqual(unhandledRejections.length, 0, 'Failed /stream must not emit unhandledRejection');
+
       const abortCtrl = new AbortController();
-      const streamResp = await fetch(`${baseUrl}/stream?v=${testVideoId}&itag=251&guest=1&speed=1.50`, {
+      const streamResp = await fetch(`${baseUrl}/stream?v=${testVideoId}&itag=251&${liveAuthQs}&speed=1.50`, {
         signal: abortCtrl.signal,
       });
       assert.strictEqual(streamResp.status, 200);
@@ -1486,12 +2006,49 @@ async function runVerification() {
       console.log(`HTTP /stream (1.5x) first chunk received: ${value.byteLength} bytes`);
       assert(value.byteLength > 0);
       abortCtrl.abort();
+
+      // Live HTTP /stream?format=opus-frames decoding >= 10 valid binary [uint16 BE][Opus] frames
+      const opusAbort = new AbortController();
+      const opusResp = await fetch(`${baseUrl}/stream?v=${testVideoId}&format=opus-frames&${liveAuthQs}`, {
+        signal: opusAbort.signal,
+      });
+      assert.strictEqual(opusResp.status, 200);
+      assert.strictEqual(opusResp.headers.get('content-type'), OPUS_FRAMES_CONTENT_TYPE);
+      assert.strictEqual(opusResp.headers.get('x-audio-format'), 'opus-frames');
+      const opusReader = opusResp.body.getReader();
+      let opusRem = Buffer.alloc(0);
+      const httpOpusFrames = [];
+      try {
+        while (httpOpusFrames.length < 10) {
+          const { done, value: chunk } = await opusReader.read();
+          if (done) break;
+          if (!chunk || chunk.byteLength === 0) continue;
+          const combined = opusRem.length > 0 ? Buffer.concat([opusRem, Buffer.from(chunk)]) : Buffer.from(chunk);
+          const parsed = parseOpusWireFrames(combined);
+          opusRem = parsed.remainder;
+          for (const item of parsed.frames) {
+            if (item.type === 'frame') {
+              assert(item.frame.length > 0 && item.frame.length < OPUS_FRAME_CONTROL);
+              httpOpusFrames.push(item.frame);
+            }
+          }
+        }
+      } finally {
+        opusAbort.abort();
+      }
+      assert(httpOpusFrames.length >= 10, `Expected >= 10 decoded HTTP opus-frames, got ${httpOpusFrames.length}`);
+      await new Promise(r => setTimeout(r, 100));
+      const postOpusMetrics = await (await fetch(`${baseUrl}/metrics`)).json();
+      assert.strictEqual(postOpusMetrics.activeStreams, 0, 'activeStreams must return to 0 after stream abort');
+      console.log(`HTTP /stream?format=opus-frames OK: decoded ${httpOpusFrames.length} binary Opus frames.`);
     } finally {
       await srv.close();
+      liveTmpStore.close();
+      fs.rmSync(livePsTmpDir, { recursive: true, force: true });
     }
 
     console.log('\n=== [4/5] Testing Video, Muxer, Subtitles, Playlist & HTTP Endpoints ===');
-    const fmtInfo = await listFormats(testVideoId, { guest: true });
+    const fmtInfo = await listFormats(testVideoId, { ...liveAuthOpts });
     assert(Array.isArray(fmtInfo.videoFormats) && fmtInfo.videoFormats.length > 0, 'Expected videoFormats');
     const topHeight = Math.max(...fmtInfo.videoFormats.map(f => Number(f.height) || 0));
     assert(topHeight >= 1080, `Expected top height >= 1080, got ${topHeight}`);
@@ -1502,7 +2059,7 @@ async function runVerification() {
 
     const shortVideoId = 'jNQXAC9IVRw';
     const tWebm0 = Date.now();
-    const webmRes = await downloadVideo(shortVideoId, null, { guest: true, container: 'webm' });
+    const webmRes = await downloadVideo(shortVideoId, null, { ...liveAuthOpts, container: 'webm' });
     assert(webmRes.buffer && webmRes.buffer.length > 100000, `Expected WebM buffer > 100KB, got ${webmRes.buffer?.length}`);
     assert.strictEqual(webmRes.buffer[0], 0x1a);
     assert.strictEqual(webmRes.buffer[1], 0x45);
@@ -1513,7 +2070,7 @@ async function runVerification() {
     console.log(`downloadVideo (WebM) OK in ${Date.now() - tWebm0}ms: ${(webmRes.buffer.length / 1024).toFixed(1)} KB (v=${webmRes.videoFormat.itag}+a=${webmRes.audioFormat.itag})`);
 
     const tMp40 = Date.now();
-    const mp4Res = await downloadVideo(shortVideoId, null, { guest: true, container: 'mp4' });
+    const mp4Res = await downloadVideo(shortVideoId, null, { ...liveAuthOpts, container: 'mp4' });
     assert(mp4Res.buffer && mp4Res.buffer.length > 100000, `Expected MP4 buffer > 100KB, got ${mp4Res.buffer?.length}`);
     assert.strictEqual(mp4Res.buffer[4], 0x66);
     assert.strictEqual(mp4Res.buffer[5], 0x74);
@@ -1523,7 +2080,7 @@ async function runVerification() {
     assert(mp4Res.buffer.includes(Buffer.from('moof')), 'Expected ISO BMFF moof box');
     console.log(`downloadVideo (fMP4) OK in ${Date.now() - tMp40}ms: ${(mp4Res.buffer.length / 1024).toFixed(1)} KB (v=${mp4Res.videoFormat.itag}+a=${mp4Res.audioFormat.itag})`);
 
-    const subs = await getSubtitles(shortVideoId, { guest: true, lang: 'en', format: 'srt' });
+    const subs = await getSubtitles(shortVideoId, { ...liveAuthOpts, lang: 'en', format: 'srt' });
     assert(Array.isArray(subs) && subs.length >= 1, 'Expected at least 1 English subtitle track');
     assert(subs[0].content.includes('-->'), 'Expected SRT timestamp arrow -->');
     console.log(`getSubtitles (en/srt) OK: ${subs[0].content.length} chars`);
@@ -1537,7 +2094,7 @@ async function runVerification() {
     const srv2 = await startServer({ port: 0, host: '127.0.0.1' });
     const baseUrl2 = `http://127.0.0.1:${srv2.port}`;
     try {
-      const fResp = await fetch(`${baseUrl2}/formats?v=${shortVideoId}&guest=1`);
+      const fResp = await fetch(`${baseUrl2}/formats?v=${shortVideoId}&${liveAuthQs}`);
       assert.strictEqual(fResp.status, 200);
       const fJson = await fResp.json();
       assert.strictEqual(fJson.videoId, shortVideoId);
@@ -1560,7 +2117,7 @@ async function runVerification() {
     }
 
     console.log('\n=== [5/5] Testing Related, Playability Auto-Skip, Smooth Queue, WatchLive & HTTP /related ===');
-    const relatedRes = await getRelatedVideos(testVideoId, { limit: 5, guest: true });
+    const relatedRes = await getRelatedVideos(testVideoId, { limit: 5, ...liveAuthOpts });
     assert(Array.isArray(relatedRes.items) && relatedRes.items.length >= 3, `Expected >= 3 related items, got ${relatedRes.items?.length}`);
     assert(relatedRes.items.every(item => !item.isLive), 'Related items must exclude live streams by default');
     assert(relatedRes.items.some(item => item.durationSec > 0), 'Expected related items with positive durations');
@@ -1578,7 +2135,7 @@ async function runVerification() {
       autoQueue: false,
       tracks: ['6LZM3_wp2ps', '00000000000', testVideoId],
     });
-    const qStream = streamQueue(liveQueue, { guest: true, itag: 251, smooth: true });
+    const qStream = streamQueue(liveQueue, { ...liveAuthOpts, itag: 251, smooth: true });
     const skippedCodes = [];
     let qStartedId = null;
     let qFirstChunk = null;
@@ -1611,7 +2168,7 @@ async function runVerification() {
     let verifiedLiveId = null;
     for (const cand of liveCandidates) {
       try {
-        const lCtx = await resolveLiveContext(cand.videoId, { guest: true });
+        const lCtx = await resolveLiveContext(cand.videoId, { ...liveAuthOpts });
         if (lCtx && lCtx.isLive && lCtx.streamUrl) {
           verifiedLiveId = cand.videoId;
           break;
@@ -1621,7 +2178,7 @@ async function runVerification() {
       }
     }
     if (verifiedLiveId) {
-      const liveAudio = watchLive(verifiedLiveId, { guest: true });
+      const liveAudio = watchLive(verifiedLiveId, { ...liveAuthOpts });
       const liveChunks = [];
       let liveBytes = 0;
       let segCount = 0;
@@ -1687,7 +2244,7 @@ async function runVerification() {
       await srv3.close();
     }
   } catch (err) {
-    if (process.env.CI) {
+    if (process.env.CI && !cli.live) {
       assert.strictEqual(unhandledRejections.length, 0, 'Unexpected unhandledRejection during offline tests');
       console.warn(`[CI Notice] Skipping live YouTube CDN test on datacenter IP: ${err.message}`);
       console.log('\nALL OFFLINE YTDLM VERIFICATION TESTS PASSED IN CI!');
